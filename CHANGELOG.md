@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0 - 2026-11-27
+
+### Changed
+- Rebuilt the owner Mini App around an upcoming send schedule, delivery totals, a live post composer, and campaign controls.
+- Put the sending schedule first on Home, group delivery history by entry, and surface account and group controls directly on their detail screens.
+- Use an AMOLED black canvas and Telegram chrome in dark mode, with a floating navigation dock above the bottom safe area.
+- Stage group selections per sender and save additions and removals together. Search and filter before applying bulk changes.
+- Expose campaign delivery limits and cooldowns in the Mini App and filter delivery history by campaign and status.
+- Return directly to the campaign in the Mini App after importing a post through the standalone bot.
+
+### Fixed
+- Respect Telegram’s content and device insets in expanded and full-screen Mini Apps.
+- Confirm before discarding unsaved post, delivery, and group message edits.
+
 ## 0.8.0 - 2026-11-27
 
 ### Added

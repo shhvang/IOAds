@@ -152,36 +152,51 @@ export async function addTarget(db: Database.Database, tenantId: string, id: num
   })();
   writeAudit(db, tenantId, "target_added", { campaignId: id, accountId: selectedAccountId, chatId });
 }
-export async function selectAllTargets(db: Database.Database, tenantId: string, id: number, accountId?: string, chatIds?: string[]): Promise<{ selected: number; skipped: number }> {
+export async function selectAllTargets(db: Database.Database, tenantId: string, id: number, accountId?: string, chatIds?: string[], removeChatIds?: string[]): Promise<{ selected: number; skipped: number }> {
   const current = db.prepare("SELECT senderAccountId FROM campaigns WHERE tenantId=? AND id=?").get(tenantId, id) as { senderAccountId: string } | undefined;
   if (!current) throw new Error("campaign not found");
   const selectedAccountId = accountId ?? current.senderAccountId;
-  requireAccount(db, tenantId, selectedAccountId, true);
+  const needsActiveAccount = !removeChatIds || Boolean(chatIds?.length);
+  requireAccount(db, tenantId, selectedAccountId, needsActiveAccount);
   const requested = chatIds && new Set(chatIds);
-  const groups = (db.prepare("SELECT chatId,enabled FROM groups WHERE tenantId=? AND accountId=? AND chatKind='group' ORDER BY title").all(tenantId, selectedAccountId) as Array<{ chatId: string; enabled: number }>).filter((group) => !requested || requested.has(group.chatId));
+  const groups = (db.prepare("SELECT chatId,title,enabled FROM groups WHERE tenantId=? AND accountId=? AND chatKind='group' ORDER BY title").all(tenantId, selectedAccountId) as Array<{ chatId: string; title: string; enabled: number }>).filter((group) => !requested || requested.has(group.chatId));
   const adapter = groups.some((group) => !group.enabled && group.chatId !== config.archiveChat) ? adapterFor(db, tenantId, selectedAccountId) : null;
   const allowed: string[] = [];
-  let skipped = requested ? requested.size - groups.length : 0;
+  const unavailable: string[] = [];
+  const missing = requested ? requested.size - groups.length : 0;
   let cursor = 0;
   await Promise.all(Array.from({ length: Math.min(8, groups.length) }, async () => {
     while (cursor < groups.length) {
       const group = groups[cursor++]!;
-      if (group.chatId === config.archiveChat) { skipped++; continue; }
+      if (group.chatId === config.archiveChat) { unavailable.push(group.title); continue; }
       if (group.enabled) { allowed.push(group.chatId); continue; }
-      try { if (await adapter?.canPost(group.chatId)) allowed.push(group.chatId); else skipped++; }
-      catch { skipped++; }
+      try { if (await adapter?.canPost(group.chatId)) allowed.push(group.chatId); else unavailable.push(group.title); }
+      catch { unavailable.push(group.title); }
     }
   }));
+  const skipped = missing + unavailable.length;
+  if (removeChatIds && skipped) {
+    const names = unavailable.sort().slice(0, 3).map((title) => title.slice(0, 80)).join(", ");
+    const remainder = skipped - Math.min(unavailable.length, 3);
+    const issue = names ? `${names}${remainder ? ` and ${remainder} more` : ""}` : `${skipped} groups`;
+    throw new Error(`Some chosen groups are no longer available: ${issue}. Check their posting permissions or unselect them.`);
+  }
   allowed.sort();
   db.transaction(() => {
-    requireAccount(db, tenantId, selectedAccountId, true);
+    if (!campaign(db, tenantId, id)) throw new Error("campaign not found");
+    requireAccount(db, tenantId, selectedAccountId, needsActiveAccount);
+    if (removeChatIds?.length) {
+      const remove = db.prepare("UPDATE campaignTargets SET enabled=0,updatedAt=? WHERE tenantId=? AND campaignId=? AND accountId=? AND chatId=? AND enabled=1");
+      for (const chatId of removeChatIds) remove.run(now(), tenantId, id, selectedAccountId, chatId);
+    }
     const count = db.prepare("SELECT COUNT(*) AS n FROM campaignTargets WHERE tenantId=? AND campaignId=? AND enabled=1").get(tenantId, id) as { n: number };
     const enabledTargets = new Set((db.prepare("SELECT chatId FROM campaignTargets WHERE tenantId=? AND campaignId=? AND accountId=? AND enabled=1").all(tenantId, id, selectedAccountId) as Array<{ chatId: string }>).map((row) => row.chatId));
-    if (count.n + allowed.filter((chatId) => !enabledTargets.has(chatId)).length > limitFor(db, tenantId, "targets")) throw new Error("target limit reached");
+    const added = allowed.filter((chatId) => !enabledTargets.has(chatId)).length;
+    if (added && count.n + added > limitFor(db, tenantId, "targets")) throw new Error("target limit reached");
     const enabledGroups = (db.prepare("SELECT COUNT(*) AS n FROM groups WHERE tenantId=? AND enabled=1 AND chatKind='group'").get(tenantId) as { n: number }).n;
     const currentGroup = db.prepare("SELECT enabled FROM groups WHERE tenantId=? AND accountId=? AND chatId=? AND chatKind='group'");
     const enableCount = allowed.filter((chatId) => !(currentGroup.get(tenantId, selectedAccountId, chatId) as { enabled: number } | undefined)?.enabled).length;
-    if (enabledGroups + enableCount > limitFor(db, tenantId, "groups")) throw new Error("enabled group limit reached");
+    if (enableCount && enabledGroups + enableCount > limitFor(db, tenantId, "groups")) throw new Error("enabled group limit reached");
     const timestamp = now();
     const enableGroup = db.prepare("UPDATE groups SET enabled=1,updatedAt=? WHERE tenantId=? AND accountId=? AND chatId=? AND chatKind='group'");
     const add = db.prepare("INSERT INTO campaignTargets (campaignId,tenantId,accountId,chatId,createdAt,updatedAt) VALUES (?,?,?,?,?,?) ON CONFLICT(campaignId,accountId,chatId) DO UPDATE SET enabled=1,updatedAt=excluded.updatedAt");
@@ -190,7 +205,7 @@ export async function selectAllTargets(db: Database.Database, tenantId: string, 
       add.run(id, tenantId, selectedAccountId, chatId, timestamp, timestamp);
     }
   }).immediate();
-  writeAudit(db, tenantId, "targets_selected_all", { campaignId: id, accountId: selectedAccountId, selected: allowed.length, skipped });
+  writeAudit(db, tenantId, removeChatIds ? "targets_selection_updated" : "targets_selected_all", { campaignId: id, accountId: selectedAccountId, selected: allowed.length, skipped, removed: removeChatIds?.length });
   return { selected: allowed.length, skipped };
 }
 export function clearTargets(db: Database.Database, tenantId: string, id: number, accountId?: string): number {

@@ -186,6 +186,17 @@ for (let index = 200; index < 208; index++) db.prepare("INSERT INTO groups (tena
   .run("tenant-a", accountId, `-100${index}`, `Group ${index}`, new Date().toISOString(), new Date().toISOString());
 assert.deepEqual(await selectAllTargets(db, "tenant-a", sourceCampaign.id), { selected: 7, skipped: 2 });
 assert.equal((db.prepare("SELECT COUNT(*) AS n FROM campaignTargets WHERE campaignId=? AND enabled=1").get(sourceCampaign.id) as { n: number }).n, 7);
+const targetEnabled = (chatId: string) => (db.prepare("SELECT enabled FROM campaignTargets WHERE campaignId=? AND accountId=? AND chatId=?")
+  .get(sourceCampaign.id, accountId, chatId) as { enabled: number } | undefined)?.enabled;
+await assert.rejects(
+  () => selectAllTargets(db, "tenant-a", sourceCampaign.id, accountId, ["-100205"], ["-100200"]),
+  /no longer available/
+);
+assert.equal(targetEnabled("-100200"), 1);
+await selectAllTargets(db, "tenant-a", sourceCampaign.id, accountId, [], ["-100200"]);
+assert.equal(targetEnabled("-100200"), 0);
+await selectAllTargets(db, "tenant-a", sourceCampaign.id, accountId, ["-100200"], []);
+assert.equal(targetEnabled("-100200"), 1);
 assert.equal(clearTargets(db, "tenant-a", sourceCampaign.id), 7);
 assert.equal((db.prepare("SELECT COUNT(*) AS n FROM campaignTargets WHERE campaignId=? AND enabled=1").get(sourceCampaign.id) as { n: number }).n, 0);
 assert.deepEqual(await selectAllTargets(db, "tenant-a", sourceCampaign.id), { selected: 7, skipped: 2 });

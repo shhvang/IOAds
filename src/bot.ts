@@ -15,7 +15,7 @@ import { back, button, editRich, editRichAt, escapeHtml, menu, replyRich, type B
 import { inlineResults, reusableRichMessage } from "./inline.js";
 import { registerAdminBot } from "./admin-bot.js";
 
-type Flow = { action: "phone" | "sending_code" | "code" | "password" | "verifying_code" | "campaign" | "payment"; accountId?: string; campaignId?: number; phone?: string; code?: string; tier?: string; method?: PaymentMethod; paymentId?: number; uiMessageId?: number };
+type Flow = { action: "phone" | "sending_code" | "code" | "password" | "verifying_code" | "campaign" | "payment"; accountId?: string; campaignId?: number; phone?: string; code?: string; tier?: string; method?: PaymentMethod; paymentId?: number; uiMessageId?: number; returnToMiniApp?: boolean };
 type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
 type CachedInlineMedia = WithoutId<Extract<InlineQueryResult, { type: "photo" | "video" | "document" | "gif" | "mpeg4_gif" | "audio" | "voice" | "sticker" }>>;
 
@@ -233,9 +233,9 @@ export function startAdsBot(db: Database.Database): void {
       return;
     }
     if (miniApp && ctx.match === "plan") return showPlan(ctx);
-    if (miniApp && ctx.match === "campaign") return beginCampaign(ctx);
+    if (miniApp && ctx.match === "campaign") return beginCampaign(ctx, true);
     const editId = miniApp ? /^edit_(\d+)$/.exec(ctx.match)?.[1] : undefined;
-    if (editId) return beginEditPost(ctx, Number(editId));
+    if (editId) return beginEditPost(ctx, Number(editId), true);
     await showHome(ctx);
   });
   bot.command("menu", showHome);
@@ -382,7 +382,7 @@ export function startAdsBot(db: Database.Database): void {
     };
     await ctx.answerInlineQuery(results, options);
   });
-  const beginCampaign = async (ctx: Context) => {
+  const beginCampaign = async (ctx: Context, returnToMiniApp = false) => {
     const tid = tenantId(ctx.from!.id);
     const list = accounts(db, tid).filter((a) => a.status === "active");
     if (ctx.callbackQuery) await ctx.answerCallbackQuery();
@@ -391,11 +391,16 @@ export function startAdsBot(db: Database.Database): void {
     const tier = (db.prepare("SELECT tierCode FROM localUsers WHERE telegramId=?").get(ctx.from!.id) as { tierCode: string }).tierCode;
     if (existing.length >= tierLimits(tier).campaigns) {
       const draft = existing.find((item) => item.status === "draft");
+      if (miniApp && returnToMiniApp && draft) {
+        const url = new URL(miniApp);
+        url.hash = `campaign/${draft.id}`;
+        return editRich(ctx, "Your plan’s campaign limit is full. Continue your existing draft.", { reply_markup: menu([[{ text: "Open draft in IOAds", web_app: { url: url.toString() }, style: "primary" }]]) });
+      }
       return editRich(ctx, draft ? "You already have a draft. Continue choosing its accounts and groups." : "Your plan’s campaign limit is full. Open a campaign to manage it.", { reply_markup: menu([[button(draft ? "Continue draft" : "Campaigns", draft ? `campaignaccounts:${draft.id}` : "campaigns", "primary")], [back("campaigns", "Back to campaigns")]]) });
     }
-    await showFlowPrompt(ctx, { action: "campaign", accountId: list[0]!.accountId }, `<h2>Step 1 · Send your post</h2><p>Send or forward the exact ad you want to publish. Text, formatting, and supported media will be kept.</p><p>Next: choose accounts and groups, set the timer, then start.</p>`, { parse_mode: "HTML", reply_markup: menu([[back("newcampaign:back", "Back to campaigns")]]) });
+    await showFlowPrompt(ctx, { action: "campaign", accountId: list[0]!.accountId, returnToMiniApp }, `<h2>Step 1 · Send your post</h2><p>Send or forward the exact ad you want to publish. Text, formatting, and supported media will be kept.</p><p>Next: choose accounts and groups, set the timer, then start.</p>`, { parse_mode: "HTML", reply_markup: menu([[back("newcampaign:back", "Back to campaigns")]]) });
   };
-  bot.callbackQuery("newcampaign", beginCampaign);
+  bot.callbackQuery("newcampaign", (ctx) => beginCampaign(ctx));
   bot.callbackQuery(/^campaignfrom:([^:]+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     const account = accounts(db, tenantId(ctx.from.id)).find((item) => item.accountId === ctx.match[1] && item.status === "active");
@@ -403,11 +408,11 @@ export function startAdsBot(db: Database.Database): void {
     await showFlowPrompt(ctx, { action: "campaign", accountId: account.accountId }, `<h2>Step 1 · Send your post</h2><p>Send or forward the exact ad you want to publish.</p>`, { parse_mode: "HTML", reply_markup: menu([[back("newcampaign:back", "Back to campaigns")]]) });
   });
   bot.callbackQuery("newcampaign:back", async (ctx) => { flows.delete(ctx.from.id); await ctx.answerCallbackQuery(); await showCampaigns(ctx); });
-  const beginEditPost = async (ctx: Context, id: number) => {
+  const beginEditPost = async (ctx: Context, id: number, returnToMiniApp = false) => {
     const campaign = db.prepare("SELECT senderAccountId FROM campaigns WHERE tenantId=? AND id=?").get(tenantId(ctx.from!.id), id) as { senderAccountId: string } | undefined;
     if (ctx.callbackQuery) await ctx.answerCallbackQuery();
     if (!campaign) return editRich(ctx, "Campaign not found.", { reply_markup: menu([[back("campaigns", "Back to campaigns")]]) });
-    await showFlowPrompt(ctx, { action: "campaign", accountId: campaign.senderAccountId, campaignId: id }, `<h2>Edit campaign post</h2><p>Send or forward the replacement post. Its content will replace the saved post; accounts, groups, and timer will stay selected.</p>`, { parse_mode: "HTML", reply_markup: menu([[back(`editcontent:cancel:${id}`, "Cancel edit")]]) });
+    await showFlowPrompt(ctx, { action: "campaign", accountId: campaign.senderAccountId, campaignId: id, returnToMiniApp }, `<h2>Edit campaign post</h2><p>Send or forward the replacement post. Its content will replace the saved post; accounts, groups, and timer will stay selected.</p>`, { parse_mode: "HTML", reply_markup: menu([[back(`editcontent:cancel:${id}`, "Cancel edit")]]) });
   };
   bot.callbackQuery(/^editcontent:(\d+)$/, (ctx) => beginEditPost(ctx, Number(ctx.match[1])));
   bot.callbackQuery(/^editcontent:cancel:(\d+)$/, async (ctx) => { flows.delete(ctx.from.id); await ctx.answerCallbackQuery(); await showCampaign(ctx, Number(ctx.match[1])); });
@@ -884,7 +889,11 @@ export function startAdsBot(db: Database.Database): void {
         inlineMode: useInline ? 1 : 0,
       }, flow.accountId!, flow.campaignId);
       flows.delete(ctx.from.id);
-      if (flow.campaignId !== undefined) await showCampaign(ctx, savedCampaignId, flow);
+      if (miniApp && flow.returnToMiniApp && ctx.chat.type === "private") {
+        const url = new URL(miniApp);
+        url.hash = flow.campaignId === undefined ? `targeting/${savedCampaignId}` : `campaign/${savedCampaignId}`;
+        await flowRich(ctx, flow, "Telegram post saved.", { reply_markup: menu([[{ text: "Continue in IOAds", web_app: { url: url.toString() }, style: "primary" }]]) });
+      } else if (flow.campaignId !== undefined) await showCampaign(ctx, savedCampaignId, flow);
       else await showCampaignAccounts(ctx, savedCampaignId, 0, flow);
     } catch (error) {
       await flowRich(ctx, flow, `${savedCampaignId ? "Campaign saved, but its screen could not open" : "Could not save this campaign"}: ${escapeHtml(String(error instanceof Error ? error.message : error))}`, { parse_mode: "HTML", reply_markup: menu([[back(savedCampaignId ? `campaign:${savedCampaignId}` : flow.campaignId ? `editcontent:cancel:${flow.campaignId}` : "newcampaign:back", savedCampaignId ? "Open campaign" : "Back to campaigns")]]) });

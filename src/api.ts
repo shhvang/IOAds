@@ -11,6 +11,10 @@ import { standalonePostingIssue, tierRank } from "./services/plans.js";
 const failure = (res: Response, error: unknown): void => { res.status(400).json({ error: String(error instanceof Error ? error.message : error) }); };
 const text = (value: string | string[]): string => Array.isArray(value) ? value[0] : value;
 const bodyText = (value: unknown, field: string): string => { if (typeof value !== "string" || !value.trim()) throw new Error(`${field} must be a non-empty string`); return value; };
+const groupIds = (value: unknown): string[] => {
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.length || entry.length > 100)) throw new Error("Choose valid groups.");
+  return [...new Set(value)];
+};
 const id = (value: string | string[]): number => { const parsed = Number(text(value)); if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error("invalid id"); return parsed; };
 
 export function createApiRouter(db: Database.Database): Router {
@@ -30,10 +34,18 @@ export function createApiRouter(db: Database.Database): Router {
     const tid = req.params.tenantId;
     const tenant = db.prepare("SELECT tierCode,state,runtime FROM tenants WHERE tenantId=?").get(tid) as { tierCode: string; state: string; runtime: string };
     const local = db.prepare("SELECT paidUntil FROM localUsers WHERE tenantId=?").get(tid) as { paidUntil: string | null } | undefined;
-    const sentToday = (db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE tenantId=? AND status='sent' AND sentAt>=date('now')").get(tid) as { n: number }).n;
+    const deliveryDays = db.prepare(`WITH RECURSIVE days(day) AS (
+      SELECT date('now','-6 days') UNION ALL SELECT date(day,'+1 day') FROM days WHERE day<date('now')
+    ), counts AS (
+      SELECT substr(sentAt,1,10) AS day, COUNT(*) AS sent FROM deliveries
+      WHERE tenantId=? AND status='sent' AND sentAt>=date('now','-6 days') GROUP BY substr(sentAt,1,10)
+    )
+    SELECT days.day, coalesce(counts.sent,0) AS sent FROM days LEFT JOIN counts USING(day) ORDER BY days.day`)
+      .all(tid) as Array<{ day: string; sent: number }>;
+    const sentToday = deliveryDays[6]!.sent;
     const enabledGroups = (db.prepare("SELECT COUNT(*) AS n FROM groups WHERE tenantId=? AND chatKind='group' AND enabled=1").get(tid) as { n: number }).n;
     res.json({ data: { ...tenant, limits: tenantLimits(db, tid), botUsername: local ? config.botUsername || null : null,
-      standalone: Boolean(local), paidUntil: local?.paidUntil ?? null, archiveConfigured: Boolean(config.archiveChat), sentToday, enabledGroups } });
+      standalone: Boolean(local), paidUntil: local?.paidUntil ?? null, archiveConfigured: Boolean(config.archiveChat), sentToday, enabledGroups, deliveryDays } });
   });
   router.get("/tenants/:tenantId/audience", (req, res) => res.json({ data: campaignAudience(db, req.params.tenantId) }));
   router.get("/tenants/:tenantId/campaigns/:id/review", (req, res) => {
@@ -52,9 +64,18 @@ export function createApiRouter(db: Database.Database): Router {
   });
   router.post("/tenants/:tenantId/campaigns/:id/select-groups", async (req, res) => {
     try {
-      const ids: unknown = req.body.chatIds;
-      if (ids !== undefined && (!Array.isArray(ids) || ids.some((value) => typeof value !== "string" || !value.length || value.length > 100))) throw new Error("Choose valid groups.");
-      res.json({ data: await selectAllTargets(db, req.params.tenantId, id(req.params.id), bodyText(req.body.accountId, "accountId"), ids as string[] | undefined) });
+      const ids = req.body.chatIds === undefined ? undefined : groupIds(req.body.chatIds);
+      res.json({ data: await selectAllTargets(db, req.params.tenantId, id(req.params.id), bodyText(req.body.accountId, "accountId"), ids) });
+    } catch (error) { failure(res, error); }
+  });
+  router.patch("/tenants/:tenantId/campaigns/:id/selection", async (req, res) => {
+    try {
+      const additions = groupIds(req.body.add);
+      const removals = groupIds(req.body.remove);
+      const adding = new Set(additions);
+      if (removals.some((chatId) => adding.has(chatId))) throw new Error("A group can only be added or removed.");
+      await selectAllTargets(db, req.params.tenantId, id(req.params.id), bodyText(req.body.accountId, "accountId"), additions, removals);
+      res.status(204).end();
     } catch (error) { failure(res, error); }
   });
   router.post("/tenants/:tenantId/campaigns/:id/clear-groups", (req, res) => {
@@ -110,14 +131,14 @@ export function createApiRouter(db: Database.Database): Router {
   router.get("/tenants/:tenantId/activity", (req, res) => {
     try {
       const campaignId = typeof req.query.campaign === "string" ? id(req.query.campaign) : null;
-      const status = req.query.status === "sent" ? "sent" : req.query.status === "issues" ? "issues" : null;
+      const status = ["sent", "queued", "issues"].find((value) => value === req.query.status) ?? null;
       const page = typeof req.query.before === "string" ? id(req.query.before) : null;
       const data = db.prepare(`SELECT d.id,d.campaignId,c.name AS campaign,g.title AS destination,d.accountId,
         d.status,d.error,d.createdAt,d.sentAt,d.nextAttemptAt FROM deliveries d JOIN campaigns c ON c.id=d.campaignId
         LEFT JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId
         WHERE d.tenantId=? AND (? IS NULL OR d.campaignId=?) AND (? IS NULL OR d.id<?)
-        AND (? IS NULL OR (?='sent' AND d.status='sent') OR (?='issues' AND d.status IN ('failed','retry','skipped')))
-        ORDER BY d.id DESC LIMIT 41`).all(req.params.tenantId, campaignId, campaignId, page, page, status, status, status) as Array<{ id: number }>;
+        AND (? IS NULL OR (?='sent' AND d.status='sent') OR (?='queued' AND d.status IN ('pending','claimed')) OR (?='issues' AND d.status IN ('failed','retry','skipped')))
+        ORDER BY d.id DESC LIMIT 41`).all(req.params.tenantId, campaignId, campaignId, page, page, status, status, status, status) as Array<{ id: number }>;
       res.json({ data: data.slice(0, 40), next: data.length > 40 ? data[39]?.id : null });
     } catch (error) { failure(res, error); }
   });

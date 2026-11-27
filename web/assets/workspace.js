@@ -23,12 +23,14 @@ const icons = {
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   edit: '<path d="M4 20h4l11-11-4-4L4 16zm9-13 4 4"/>',
   check: '<path d="m5 12 4 4 10-10"/>',
+  refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 8a7 7 0 0 1 12-2l2 3M4 15l2 3a7 7 0 0 0 12-2"/>',
   chat: '<path d="m3 11 18-7-5 16-5-5zm8 4 5-5"/>',
 };
 const icon = (name, css = "") => `<svg class="${css}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 const html = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const enc = encodeURIComponent;
 const number = (value) => Number(value).toLocaleString();
+const compactNumber = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 const date = (value) => value ? new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
 const route = () => (location.hash.slice(1) || "home").split("/");
 const account = (id) => state.accounts.find((item) => item.accountId === id);
@@ -47,7 +49,7 @@ function button(label, options = {}) {
 }
 const back = (label, to) => `<button type="button" class="back" data-go="${html(to)}">${icon("left")}${html(label)}</button>`;
 const heading = (title, action = "") => `<div class="page-head"><h1>${html(title)}</h1>${action}</div>`;
-const refresh = '<button type="button" class="text" data-action="refresh">Refresh</button>';
+const refresh = `<button type="button" class="icon-button" data-action="refresh" aria-label="Refresh">${icon("refresh")}</button>`;
 const empty = (title, detail, action = "") => `<div class="card empty"><strong>${html(title)}</strong>${detail ? `<p class="hint">${html(detail)}</p>` : ""}${action}</div>`;
 const section = (title, content) => `<section><div class="section-head"><h2>${html(title)}</h2></div>${content}</section>`;
 const badge = (label, tone = "") => `<span class="tag ${tone}">${html(label)}</span>`;
@@ -68,14 +70,26 @@ function segments(name, value, choices) {
 }
 
 function theme() {
+  const root = document.documentElement;
   const dark = telegram?.colorScheme ? telegram.colorScheme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-  document.documentElement.dataset.scheme = dark ? "dark" : "light";
-  const color = dark ? "#0d0d0f" : "#f2f2f7";
+  root.dataset.scheme = dark ? "dark" : "light";
+  const color = getComputedStyle(root).getPropertyValue("--bg").trim();
   document.querySelector('meta[name="theme-color"]').content = color;
   if (telegram?.isVersionAtLeast?.("6.9")) telegram.setHeaderColor?.(color);
   if (telegram?.isVersionAtLeast?.("6.1")) telegram.setBackgroundColor?.(color);
+  if (telegram?.isVersionAtLeast?.("7.10")) telegram.setBottomBarColor?.(color);
 }
-document.querySelector(".brand-icon").innerHTML = icon("campaigns");
+function syncHostLayout() {
+  const root = document.documentElement;
+  root.classList.toggle("telegram-fullscreen", Boolean(telegram?.isFullscreen));
+  for (const side of ["top", "bottom", "left", "right"]) {
+    for (const [kind, insets] of [["device", telegram?.safeAreaInset], ["content", telegram?.contentSafeAreaInset]]) {
+      if (Number.isFinite(insets?.[side])) root.style.setProperty(`--${kind}-${side}`, `${Math.max(0, insets[side])}px`);
+    }
+  }
+}
+syncHostLayout();
+for (const event of ["safeAreaChanged", "contentSafeAreaChanged", "fullscreenChanged"]) telegram?.onEvent?.(event, syncHostLayout);
 theme();
 telegram?.onEvent?.("themeChanged", theme);
 telegram?.ready?.();
@@ -103,7 +117,7 @@ async function refreshState() {
   [state.overview, state.accounts, state.campaigns, state.audience] = await Promise.all([
     data("/overview"), data("/accounts"), data("/campaigns"), data("/audience"),
   ]);
-  document.getElementById("plan").textContent = planName();
+
 }
 function showFeedback(message, error = false) {
   feedback.textContent = message || "";
@@ -126,27 +140,30 @@ function errorMessage(error) {
   return value || "Something went wrong. Try again.";
 }
 
-function go(to, replace = false) {
+async function go(to, replace = false) {
   if (state.login && !to.startsWith("login")) {
     showFeedback("Finish or cancel this account login before leaving.", true);
     return;
   }
+  if (document.querySelector("dialog[open]") || (route().join("/") === to && !replace)) return;
+  if (hasSelectionChanges() && !await confirmAction("Discard group changes?", "Your edits to this account’s selection haven’t been saved.", "Discard changes", true)) return;
+  if (hasFormChanges() && !await confirmAction("Discard edits?", "The changes on this screen haven’t been saved.", "Discard edits", true)) return;
   state.search = "";
   state.visible = 30;
   state.groupFilter = "all";
   showFeedback("");
   history[replace ? "replaceState" : "pushState"](null, "", `#${to}`);
   window.scrollTo(0, 0);
-  void render(true);
+  await render(true);
 }
 function shellNavigation() {
   const [page, id] = route();
   const current = { campaign: "campaigns", create: "campaigns", targeting: "campaigns", edit: "campaigns", timing: "campaigns", login: "accounts", account: "accounts", group: "groups" }[page] || page;
   const labels = [["home", "Home"], ["campaigns", "Campaigns"], ["accounts", "Accounts"], ["groups", "Groups"], ["activity", "Activity"]];
-  const parent = { campaign: "campaigns", create: "campaigns", targeting: `campaign/${id}`, edit: `campaign/${id}`, timing: `campaign/${id}`, account: "accounts", group: `groups/${id}`, activity: id ? `campaign/${id}` : null, plan: "home" }[page];
+  const parent = { campaign: "campaigns", create: "campaigns", targeting: `campaign/${id}`, edit: `campaign/${id}`, timing: `campaign/${id}`, account: "accounts", group: `groups/${id}`, activity: id ? `campaign/${id}` : null, login: state.login ? null : id ? `account/${id}` : "accounts", plan: "home" }[page];
   tabs.hidden = false;
-  tabs.innerHTML = `<div class="tab-inner">${labels.map(([key, label]) =>
-    `<button type="button" data-go="${key}" ${current === key ? 'aria-current="page"' : ""}>${icon(key)}<span>${label}</span></button>`).join("")}</div>`;
+  tabs.innerHTML = `<div class="rail-brand">${icon("campaigns")}<strong>IOAds</strong></div><div class="tab-inner">${labels.map(([key, label]) =>
+    `<button type="button" data-go="${key}" ${current === key ? 'aria-current="page"' : ""}><span class="tab-icon">${icon(key)}</span><span>${label}</span></button>`).join("")}</div><button type="button" class="rail-plan" data-go="plan">${icon("clock")}<span>${planName()} plan</span></button>`;
   telegram?.BackButton?.offClick?.(hostBack);
   if (parent) {
     telegram?.BackButton?.onClick?.(hostBack);
@@ -154,8 +171,11 @@ function shellNavigation() {
   } else telegram?.BackButton?.hide?.();
 }
 function hostBack() {
+  const dialog = document.querySelector("dialog[open]");
+  if (dialog) { dialog.close(); return; }
+  if (state.busy) return;
   const [page, id] = route();
-  go(({ targeting: `campaign/${id}`, edit: `campaign/${id}`, timing: `campaign/${id}`, group: `groups/${id}`, campaign: "campaigns", create: "campaigns", account: "accounts", activity: id ? `campaign/${id}` : "home", plan: "home" })[page] || "home");
+  go(({ targeting: `campaign/${id}`, edit: `campaign/${id}`, timing: `campaign/${id}`, group: `groups/${id}`, campaign: "campaigns", create: "campaigns", account: "accounts", activity: id ? `campaign/${id}` : "home", login: id ? `account/${id}` : "accounts", plan: "home" })[page] || "home");
 }
 
 function totals(id) {
@@ -166,72 +186,123 @@ function campaignStatus(item, audience) {
   if (item.status === "scheduled") return audience.ready ? badge("Scheduled", "good") : badge("No ready groups", "warn");
   return ({ draft: badge("Draft"), paused: badge("Paused", "warn"), cancelled: badge("Stopped") })[item.status] || badge(item.status);
 }
-function campaignRow(item) {
+function campaignRow(item, upcoming = false) {
   const audience = totals(item.id);
-  return row(item.name, `${audience.ready} ready · every ${interval(item.intervalSeconds)}`, `campaign/${item.id}`, "campaigns", campaignStatus(item, audience));
-}
-function nextStep() {
-  const draft = state.campaigns.find((item) => item.status === "draft");
-  const available = activeAccounts().length > 0;
-  if (!available) {
-    const prior = state.accounts.find((item) => item.phone);
-    return prior ? ["Reconnect an account", "Restore a sender to work with its groups.", `account/${enc(prior.accountId)}`, "accounts"]
-      : ["Connect an account", "Add the separate Telegram account that will send your posts.", "login", "accounts"];
+  const summary = `${countText(audience.selected)} · every ${interval(item.intervalSeconds)}`;
+  if (upcoming && item.nextRunAt && audience.ready) {
+    const due = new Date(item.nextRunAt) <= new Date();
+    return `<button type="button" class="row scheduled-row" data-go="campaign/${item.id}">
+      <time class="run-time" datetime="${html(item.nextRunAt)}">${html(due ? "Due now" : date(item.nextRunAt))}</time>
+      <span class="row-copy"><strong>${html(item.name)}</strong><small>${html(summary)}</small></span>${icon("right", "chevron")}
+    </button>`;
   }
-  if (draft) return ["Continue draft", draft.name, `campaign/${draft.id}`, "edit"];
-  if (state.campaigns.filter((item) => item.status !== "cancelled").length < state.overview.limits.campaigns)
-    return ["New campaign", "Write a post, choose groups, and review before starting.", "create", "plus"];
-  return null;
+  return row(item.name, summary, `campaign/${item.id}`, "", campaignStatus(item, audience));
+}
+function canCreate() {
+  return activeAccounts().length && state.campaigns.filter((item) => item.status !== "cancelled").length < state.overview.limits.campaigns;
+}
+function deliveryChart(days) {
+  if (!days?.length) return "";
+  const peak = Math.max(1, ...days.map((day) => day.sent));
+  const weekday = new Intl.DateTimeFormat(undefined, { weekday: "short", timeZone: "UTC" });
+  return `<figure class="delivery-chart">
+    <figcaption>Last 7 days <small>UTC</small></figcaption>
+    <ul aria-label="Successful sends by day">${days.map(({ day, sent }, i) => {
+      const label = weekday.format(new Date(day));
+      return `<li class="${i === days.length - 1 ? "today" : ""}" aria-label="${html(label)}, ${number(sent)} sent">
+        <span class="bar-track" aria-hidden="true"><span class="bar-value" title="${number(sent)} sent">${compactNumber.format(sent)}</span><span class="bar" style="--weight:${sent / peak}"></span></span>
+        <small aria-hidden="true">${html(label)}</small></li>`;
+    }).join("")}</ul>
+  </figure>`;
 }
 function home() {
-  const { sentToday, limits, enabledGroups, state: workspaceState, runtime } = state.overview;
-  const running = state.campaigns.filter((item) => item.status === "scheduled" && totals(item.id).ready);
-  const next = nextStep();
-  const display = [
-    ["Campaigns", "campaigns"], ["Accounts", "accounts"], ["Groups", "groups"], ["Activity", "activity"],
-  ];
-  return heading("Overview", refresh) +
-    (workspaceState !== "active" || runtime !== "service" ? notice("This workspace is inactive. Scheduled delivery is paused.") : "") +
-    `<section class="card overview" aria-label="Delivery overview">
-      <div class="overview-top"><div><small>Sent today</small><strong>${number(sentToday)}</strong></div><small>of ${number(limits.dailyMessages)} daily</small></div>
-      <progress aria-label="Daily send allowance used" value="${Math.min(sentToday, limits.dailyMessages)}" max="${Math.max(limits.dailyMessages, 1)}"></progress>
-      <dl>${metric("Running", running.length)}${metric("Accounts", `${activeAccounts().length} / ${limits.accounts}`)}${metric("Enabled groups", number(enabledGroups))}</dl>
-    </section>` +
-    (next ? `<section class="card panel stack"><p class="hint">${html(next[1])}</p>${button(next[0], { to: next[2], glyph: next[3], style: "primary full" })}</section>` : "") +
-    section("Quick access", `<div class="shortcuts">${display.map(([label, to]) =>
-      `<button type="button" class="shortcut" data-go="${to}">${icon(to)}${label}</button>`).join("")}</div>`) +
-    (running.length ? section("Scheduled campaigns", group(running.slice(0, 3).map(campaignRow))) : "") +
-    group([row("Plan & limits", planName(), "plan", "clock")]);
+  const { sentToday, limits, enabledGroups, state: workspaceState, runtime, deliveryDays } = state.overview;
+  const scheduled = state.campaigns.filter((item) => item.status === "scheduled")
+    .sort((left, right) => (left.nextRunAt || "~").localeCompare(right.nextRunAt || "~"));
+  const draft = state.campaigns.find((item) => item.status === "draft");
+  const prior = state.accounts.find((item) => item.phone);
+  const setup = !activeAccounts().length
+    ? button(prior ? "Reconnect sender" : "Connect a sender", { to: prior ? `account/${enc(prior.accountId)}` : "login", glyph: "plus", style: "primary" })
+    : "";
+  const create = canCreate() ? button("New campaign", { to: "create", glyph: "plus", style: "primary" }) : "";
+  const active = workspaceState === "active" && runtime === "service";
+  const action = setup || create;
+  return `<div class="page-head overview-head"><h1>Overview</h1><div class="header-actions">${action}${refresh}</div></div>` +
+    (!active ? notice("This workspace is inactive. Scheduled delivery is paused.") : "") +
+    `<div class="home-grid">
+      <section class="schedule-panel">
+        <div class="section-head"><h2>Sending schedule</h2><button type="button" class="text" data-go="campaigns">Campaigns ${icon("right")}</button></div>
+        ${scheduled.length ? group(scheduled.slice(0, 5).map((item) => campaignRow(item, active))) : empty("Nothing scheduled", activeAccounts().length ? "Choose a campaign and review its destinations to start sending." : "Connect the Telegram account that will send your posts.")}
+        ${draft ? `<div class="draft-row">${row(draft.name, "Continue draft", `campaign/${draft.id}`, "edit")}</div>` : ""}
+      </section>
+      <section class="delivery-panel">
+        <div class="section-head"><h2>Deliveries</h2><button type="button" class="text" data-go="activity">Activity ${icon("right")}</button></div>
+        <div class="daily-total"><strong>${number(sentToday)}</strong><span>sent today <small>of ${number(limits.dailyMessages)} daily</small></span></div>
+        ${deliveryChart(deliveryDays)}
+      </section>
+    </div>
+    <div class="workspace-links">
+      ${row("Connected senders", `${number(activeAccounts().length)} of ${number(limits.accounts)}`, "accounts", "accounts")}
+      ${row("Enabled groups", number(enabledGroups), "groups", "groups")}
+      <div class="plan-link phone-only">${row("Plan & limits", planName(), "plan", "clock")}</div>
+    </div>`;
 }
 function campaignList() {
-  const filters = [["all", "All"], ["scheduled", "Scheduled"], ["draft", "Drafts"], ["paused", "Paused"]];
+  const filters = [["all", "All"], ["scheduled", "Scheduled"], ["draft", "Drafts"], ["paused", "Paused"], ["cancelled", "Stopped"]];
   const full = state.campaigns.filter((item) => item.status !== "cancelled").length >= state.overview.limits.campaigns;
-  return heading("Campaigns", refresh) +
-    (activeAccounts().length && !full ? button("New campaign", { to: "create", glyph: "plus", style: "primary" }) : "") +
+  return heading("Campaigns", `<div class="header-actions">${canCreate() ? button("New campaign", { to: "create", glyph: "plus", style: "primary" }) : ""}${refresh}</div>`) +
     (!activeAccounts().length ? notice("Connect a sender account before creating a campaign.") : "") +
     (full ? `<p class="hint">${state.overview.limits.campaigns} campaign slots in use. Stopped campaigns don’t use a slot.</p>` : "") +
-    (state.campaigns.length ? segments("Campaign status", state.campaignFilter, filters) + search("Find a campaign") + '<div id="results"></div>' :
+    (state.campaigns.length ? `<div class="list-tools">${search("Find a campaign")}${segments("Campaign status", state.campaignFilter, filters)}</div>` + '<div id="results"></div>' :
       empty("No campaigns yet", "Start with a draft. Choose where and when it sends before you start it.", !activeAccounts().length ? button("Connect account", { to: "login" }) : ""));
 }
 function campaignResults() {
   const items = state.campaigns.filter((item) => (state.campaignFilter === "all" || item.status === state.campaignFilter) && matches(item.name));
-  return items.length ? group(items.slice(0, state.visible).map(campaignRow)) + more(items.length) : empty("No matching campaigns", "Change the status filter or search.");
+  return items.length ? group(items.slice(0, state.visible).map((item) => campaignRow(item))) + more(items.length) : empty("No matching campaigns", "Change the status filter or search.");
 }
 function botLink(label, start) {
   const username = state.overview.botUsername;
   if (!username || !/^[a-z0-9_]+$/i.test(username)) return "";
   return `<a class="action secondary" href="https://t.me/${username}?start=${enc(start)}" data-telegram-link>${icon("chat")}${html(label)}</a>`;
 }
+function preview(message = "", note = "") {
+  return `<section class="preview">
+    <div class="section-head"><h2>Post preview</h2><small data-character-count>${message ? number(message.length) + " / 4,096" : ""}</small></div>
+    <div class="preview-stage"><p class="post" data-post-preview>${html(message || "Your post will appear here.")}</p></div>
+    ${note ? `<p class="hint preview-note">${html(note)}</p>` : ""}
+  </section>`;
+}
+function composeField(label, message = "", required = false) {
+  return `<div class="compose-field">
+    <div class="split"><label for="compose-message" class="field">${html(label)}</label>
+      <button type="button" class="text" data-compose-toggle aria-pressed="false" aria-controls="compose-preview">Preview</button>
+    </div>
+    <textarea id="compose-message" name="message" maxlength="4096" data-compose placeholder="Write your post…" ${required ? "required" : ""}>${html(message)}</textarea>
+    <div id="compose-preview" class="preview-stage" hidden>
+      <p class="post" data-post-preview>${html(message || "Your post will appear here.")}</p>
+      <small data-character-count>${number(message.length)} / 4,096</small>
+    </div>
+  </div>`;
+}
 function newCampaign() {
   const accounts = activeAccounts();
   if (!accounts.length) return back("Campaigns", "campaigns") + heading("New campaign") + empty("Connect a sender first", "", button("Connect account", { to: "login" }));
-  return back("Campaigns", "campaigns") + heading("New campaign") + `<form class="card panel stack" data-form="create">
-    <label class="field">Campaign name<input name="name" maxlength="120" placeholder="e.g. Weekend offer" required></label>
-    <label class="field">Post text<textarea name="message" maxlength="4096" placeholder="Write the message your groups will receive" required></textarea></label>
-    ${accountSelect(accounts, accounts[0].accountId, "Sender account", "senderAccountId")}
-    <button class="action primary" type="submit">Save draft & choose groups</button>
-    ${botLink("Use a Telegram post instead", "campaign")}
-  </form>`;
+  return back("Campaigns", "campaigns") + heading("New campaign") + `<div class="composer">
+    <form class="form-panel stack" data-form="create">
+      <label class="field">Campaign name<input name="name" maxlength="120" placeholder="e.g. Weekend offer" required></label>
+      ${composeField("Post text", "", true)}
+      <div class="field-grid">
+        ${accountSelect(accounts, accounts[0].accountId, "First sender", "senderAccountId")}
+        ${frequencyField(3600)}
+      </div>
+      <button class="action primary" type="submit">Save draft & choose groups ${icon("right")}</button>
+      ${botLink("Import a Telegram post", "campaign")}
+    </form>
+    ${preview()}
+  </div>`;
+}
+function frequencyField(seconds) {
+  return `<label class="field">Frequency in minutes<input type="number" name="minutes" min="5" max="60" step="any" value="${seconds / 60}" required></label>`;
 }
 function accountSelect(accounts, selected, label, name, action = "") {
   return `<label class="field">${label}<select name="${name}" ${action ? `data-change="${action}"` : ""}>${accounts.map((item) =>
@@ -241,95 +312,143 @@ function campaignDetail(item, review) {
   const audience = totals(item.id);
   const running = item.status === "scheduled";
   const issue = review.postingIssue;
-  const ready = audience.ready > 0 && !issue;
   const targetRoute = `targeting/${item.id}`;
   const usable = state.overview.state === "active" && state.overview.runtime === "service";
-  const action = item.status === "paused" ? "Resume campaign" : item.status === "cancelled" ? "Restart campaign" : "Start campaign";
+  const action = item.status === "paused" ? "Resume" : item.status === "cancelled" ? "Restart" : "Start campaign";
   const premiumNames = audience.premium.map((sender) => accountName(account(sender.accountId))).join(", ");
-  return back("Campaigns", "campaigns") + heading(item.name, refresh) +
-    `<section class="card overview"><div class="split"><h2>Schedule</h2>${campaignStatus(item, audience)}</div>
-      <dl>${metric("Ready", number(audience.ready))}${metric("Selected", number(audience.selected))}${metric("Frequency", interval(item.intervalSeconds))}</dl>
-      ${running && audience.ready && item.nextRunAt ? `<p class="hint">Next round · ${html(date(item.nextRunAt))}</p>` : ""}
-      ${running ? button("Pause campaign", { action: "pause", style: "secondary" }) : ""}
-    </section>` +
+  const hostedPost = item.contentKind === "media" || item.contentKind === "rich";
+  const launch = running ? button("Pause", { action: "pause" })
+    : audience.ready > 0 && !issue && usable ? button(action, { action: "schedule", style: "primary", value: action })
+    : !audience.selected ? button("Choose groups", { to: targetRoute, style: "primary" }) : "";
+  return back("Campaigns", "campaigns") + heading(item.name, `<div class="header-actions">${launch}${refresh}</div>`) +
     (issue ? notice(issue) : "") +
     (!usable ? notice("This workspace is inactive. Activate it before starting a campaign.") : "") +
-    (premiumNames ? `<section class="card panel stack"><h2>Sender needs Premium</h2><p class="hint">${html(premiumNames)} can’t send this post with its custom emoji. The selections are saved. Replace the post or retry after the account gets Premium.</p>${button("Retry blocked senders", { action: "retry-senders" })}</section>` : "") +
-    (review.previousPremiumError ? notice("Some destinations may have been switched off after a custom emoji failure. Open Choose groups to select them again.") : "") +
-    (!audience.selected && !review.previousPremiumError ? notice("Choose the groups that will receive this post.") : "") +
-    (audience.selected > audience.ready && !premiumNames ? notice("Some selected destinations are unavailable. Check that their accounts are connected and their groups are enabled.") : "") +
-    group([
-      row("Choose groups", countText(audience.selected) + " selected", targetRoute, "groups"),
-      row("Set frequency", `Every ${interval(item.intervalSeconds)}`, `timing/${item.id}`, "clock"),
-      row("Delivery activity", "", `activity/${item.id}`, "activity"),
-    ]) +
-    section("Post preview", `<div class="card panel stack"><p class="post">${html(item.message)}</p>
-      ${item.contentKind === "media" || item.contentKind === "rich" ? '<small>This preview shows text only. The saved Telegram post includes its original content.</small>' : ""}
-      ${button("Edit post", { to: `edit/${item.id}`, glyph: "edit" })}</div>`) +
-    `<div class="stack">
-      ${running ? "" : ready && usable ? button(action, { action: "schedule", style: "primary", value: action })
-        : !audience.selected ? button("Choose groups", { to: targetRoute, style: "primary" }) : ""}
+    (premiumNames ? notice(`${premiumNames} needs Telegram Premium to send this post with its custom emoji.`) + button("Retry blocked senders", { action: "retry-senders" }) : "") +
+    (review.previousPremiumError ? notice("Some destinations may have been switched off after a custom emoji failure. Select them again in Destinations.") : "") +
+    (audience.selected > audience.ready && !premiumNames ? notice("Some destinations are unavailable. Check their sender connection and group permissions.") : "") +
+    `<div class="campaign-grid">
+      <section class="campaign-control">
+        <div class="section-head"><h2>Delivery</h2>${campaignStatus(item, audience)}</div>
+        <dl class="delivery-summary">${metric("Ready to send", `${number(audience.ready)} / ${number(audience.selected)}`)}
+          ${metric("Next round", running && audience.ready && usable && item.nextRunAt ? date(item.nextRunAt) : "—")}</dl>
+        ${group([
+          row("Destinations", countText(audience.selected) + " selected", targetRoute, "groups"),
+          row("Frequency & limits", `Every ${interval(item.intervalSeconds)}`, `timing/${item.id}`, "clock"),
+          row("Delivery history", "", `activity/${item.id}`, "activity"),
+        ])}
+      </section>
+      <div class="campaign-post">
+        ${preview(item.message, hostedPost ? "Text preview of the saved Telegram post." : "")}
+        ${button("Edit post", { to: `edit/${item.id}`, glyph: "edit" })}
+      </div>
+    </div>
+    <details class="management"><summary>Manage campaign</summary>
       ${item.status === "cancelled" || item.status === "draft" ? button("Delete campaign", { action: "delete-campaign", style: "danger" })
         : button("Stop campaign", { action: "cancel", style: "danger" })}
-    </div>`;
+    </details>`;
 }
 function campaignTiming(item) {
-  return back("Campaign", `campaign/${item.id}`) + heading("Posting frequency") +
-    `<form class="card panel stack" data-form="timing">
-      <label class="field">Minutes between rounds<input type="number" name="minutes" min="5" max="60" step="any" value="${item.intervalSeconds / 60}" required></label>
-      <p class="hint">Choose between 5 and 60 minutes. Daily limits and Telegram rate limits can delay individual deliveries.</p>
-      <button class="action primary" type="submit">Save frequency</button>
+  return back("Campaign", `campaign/${item.id}`) + heading("Frequency & limits") +
+    `<form class="form-panel stack" data-form="timing">
+      ${frequencyField(item.intervalSeconds)}
+      <p class="hint">Rounds run every 5–60 minutes. Individual deliveries may be delayed by limits and cooldowns.</p>
+      <label class="field">Campaign daily send limit<input type="number" name="dailyLimit" min="0" max="1000000" value="${item.dailyLimit}" required></label>
+      <div class="field-grid">
+        <label class="field">Sender cooldown (sec)<input type="number" name="accountCooldownSeconds" min="0" max="31536000" value="${item.accountCooldownSeconds}" required></label>
+        <label class="field">Group cooldown (sec)<input type="number" name="groupCooldownSeconds" min="0" max="31536000" value="${item.groupCooldownSeconds}" required></label>
+      </div>
+      <p class="hint">Use 0 for no extra campaign limit or cooldown.</p>
+      <button class="action primary" type="submit">Save delivery settings</button>
     </form>`;
 }
 function campaignEdit(item) {
   const formatted = item.contentKind === "media" || item.contentKind === "rich" || item.messageEntities !== "[]" || !!item.sourceMessageId || !!item.richContent || !!item.richMessage || !!item.inlineOptions && item.inlineOptions !== "{}";
   return back("Campaign", `campaign/${item.id}`) + heading("Edit post") +
-    `<form class="card panel stack" data-form="edit">
-      <label class="field">Campaign name<input name="name" maxlength="120" value="${html(item.name)}" required></label>
-      <label class="field">${formatted ? "Replace with plain text (optional)" : "Post text"}<textarea name="message" maxlength="4096" ${formatted ? "" : "required"}>${formatted ? "" : html(item.message)}</textarea></label>
-      ${formatted ? '<p class="hint">Leave the post field empty to keep the saved Telegram post.</p>' : ""}
-      <button class="action primary" type="submit">Save changes</button>
-      ${botLink("Replace with a Telegram post", `edit_${item.id}`)}
-    </form>`;
+    `<div class="composer">
+      <form class="form-panel stack" data-form="edit">
+        <label class="field">Campaign name<input name="name" maxlength="120" value="${html(item.name)}" required></label>
+        ${composeField(formatted ? "Replace with plain text (optional)" : "Post text", formatted ? "" : item.message, !formatted)}
+        ${formatted ? '<p class="hint">Leave the post field empty to keep the saved Telegram post.</p>' : ""}
+        <button class="action primary" type="submit">Save changes</button>
+        ${botLink("Replace from Telegram", `edit_${item.id}`)}
+      </form>
+      ${preview(formatted ? "" : item.message, formatted ? "Preview of the plain-text replacement." : "")}
+    </div>`;
 }
 function more(total) {
   return total > state.visible ? `<div class="panel">${button("Show more", { action: "more" })}</div>` : "";
 }
-function groupDirectory({ item, selectedAccount, groups, targets }) {
-  if (!selectedAccount) return heading("Groups") + empty("Connect a sender first", "Groups are loaded from a connected Telegram account.", button("Connect account", { to: "login", style: "primary" }));
-  const targeting = Boolean(item);
-  const available = targeting ? state.accounts.filter((sender) => sender.status === "active" || targets.some((target) => target.accountId === sender.accountId && target.enabled)) : activeAccounts();
-  const targetCount = targets.filter((target) => target.accountId === selectedAccount.accountId && target.enabled).length;
-  const path = targeting ? `campaign/${item.id}` : "groups";
-  return (targeting ? back("Campaign", path) : "") +
-    heading(targeting ? "Choose groups" : "Groups", button("Sync", { action: "sync", disabled: selectedAccount.status !== "active" })) +
-    `<div class="card panel stack">${accountSelect(available, selectedAccount.accountId, "Telegram account", "accountId", "group-account")}
-      <p class="hint">${targeting ? `${countText(targetCount)} selected for this account.` : `${number(groups.filter((entry) => entry.enabled).length)} enabled for this account.`}
-      ${targeting && item.status === "scheduled" ? " Changes apply to the scheduled campaign immediately." : ""}</p>
+function membership(targets, accountId) {
+  return new Set(targets.filter((target) => target.accountId === accountId && target.enabled).map((target) => target.chatId));
+}
+function selectionChanges(picker = context.picker) {
+  if (!picker) return { add: [], remove: [] };
+  return {
+    add: [...picker.selected].filter((id) => !picker.saved.has(id)),
+    remove: [...picker.saved].filter((id) => !picker.selected.has(id)),
+  };
+}
+function hasSelectionChanges() {
+  const { add, remove } = selectionChanges();
+  return add.length + remove.length > 0;
+}
+function pickerStatus({ item, picker }) {
+  const { add, remove } = selectionChanges(picker);
+  const pending = add.length + remove.length;
+  return `<div class="selection-bar">
+    <div><strong>${countText(picker.selected.size)} selected</strong><small>${pending ? `${pending} unsaved ${pending === 1 ? "change" : "changes"}` : "For this sender"}</small></div>
+    ${pending ? button("Save selection", { action: "save-selection", style: "primary" })
+      : button("Review campaign", { to: `campaign/${item.id}`, glyph: "check" })}
+  </div>`;
+}
+function groupDirectory(directory) {
+  const { item, selectedAccount, groups, targets } = directory;
+  const backLink = item ? back("Campaign", `campaign/${item.id}`) : "";
+  if (!selectedAccount) return backLink + heading(item ? "Destinations" : "Groups") + empty("Connect a sender first", "Groups are loaded from a connected Telegram account.", button("Connect account", { to: "login", style: "primary" }));
+  const available = item ? state.accounts.filter((sender) => sender.status === "active" || targets.some((target) => target.accountId === sender.accountId && target.enabled)) : activeAccounts();
+  return backLink +
+    heading(item ? "Destinations" : "Groups", button("Sync groups", { action: "sync", glyph: "refresh", disabled: selectedAccount.status !== "active" })) +
+    `<div class="directory-tools">${accountSelect(available, selectedAccount.accountId, "Sender account", "accountId", "group-account")}
+      ${groups.length ? search("Find a group") : ""}
     </div>` +
     (selectedAccount.status !== "active" ? notice("Reconnect this account to add destinations. You can still remove saved selections.") : "") +
-    (targeting && groups.length ? `<div class="controls">${button("Select all groups", { action: "select-all", disabled: selectedAccount.status !== "active" })}${targetCount ? button("Clear selection", { action: "clear-groups" }) : ""}</div>` : "") +
-    (groups.length ? segments("Group filter", state.groupFilter, [["all", "All"], ["selected", targeting ? "Selected" : "Enabled"]]) + search("Find a group") + '<div id="results"></div>'
-      : empty("No groups loaded", "Sync to list the groups this account already belongs to.", selectedAccount.status === "active" ? button("Sync groups", { action: "sync" }) : "")) +
-    (targeting ? button("Review campaign", { to: path, style: "primary" }) : "");
+    (groups.length ? `<div class="directory-actions">
+      ${segments("Group filter", state.groupFilter, [["all", "All"], ["selected", item ? "Selected" : "Enabled"], ["off", item ? "Unselected" : "Disabled"]])}
+      ${item ? `<div class="controls">${button("Select matches", { action: "select-matches", disabled: selectedAccount.status !== "active" })}${button("Clear matches", { action: "clear-matches" })}</div>` : ""}
+    </div><div id="results"></div>` : empty("No groups loaded", "Sync to list the groups this account already belongs to.")) +
+    (item ? `<div id="picker-status">${pickerStatus(directory)}</div>` : "");
 }
-function groupResults(context) {
-  const { item, selectedAccount, groups, targets } = context;
+function matchingGroups({ item, groups, picker }) {
+  return groups.filter((entry) => {
+    const selected = item ? picker.selected.has(entry.chatId) : entry.enabled;
+    return matches(entry.title, entry.username) && (state.groupFilter === "all" || (state.groupFilter === "selected" ? selected : !selected));
+  });
+}
+function groupResults(directory) {
+  const { item, selectedAccount, picker } = directory;
   if (!selectedAccount) return "";
-  const selected = new Set(targets.filter((target) => target.accountId === selectedAccount.accountId && target.enabled).map((target) => target.chatId));
-  const shown = groups.filter((entry) => matches(entry.title, entry.username) && (state.groupFilter === "all" || (item ? selected.has(entry.chatId) : entry.enabled)));
+  const shown = matchingGroups(directory);
   if (!shown.length) return empty("No matching groups", "Change the filter or search.");
   return group(shown.slice(0, state.visible).map((entry) => item
-    ? `<label class="row"><input type="checkbox" data-change="target" value="${html(entry.chatId)}" ${selected.has(entry.chatId) ? "checked" : ""}
-        ${selectedAccount.status !== "active" && !selected.has(entry.chatId) ? "disabled" : ""}><span class="row-copy"><strong>${html(entry.title)}</strong>
-        ${selected.has(entry.chatId) && !entry.enabled ? "<small>Posting disabled for this group</small>" : entry.username ? `<small>@${html(entry.username)}</small>` : ""}</span></label>`
-    : row(entry.title, entry.username ? "@" + entry.username : "", `group/${enc(selectedAccount.accountId)}/${enc(entry.chatId)}`, "groups", badge(entry.enabled ? "Enabled" : "Off", entry.enabled ? "good" : "")))) + more(shown.length);
+    ? `<label class="row pick-row"><input type="checkbox" data-change="target" value="${html(entry.chatId)}" ${picker.selected.has(entry.chatId) ? "checked" : ""}
+        ${selectedAccount.status !== "active" && !picker.saved.has(entry.chatId) ? "disabled" : ""}><span class="row-copy"><strong>${html(entry.title)}</strong>
+        ${entry.username ? `<small>@${html(entry.username)}</small>` : ""}</span>
+        ${!entry.enabled ? badge("Posting off") : ""}</label>`
+    : row(entry.title, entry.username ? "@" + entry.username : "", `group/${enc(selectedAccount.accountId)}/${enc(entry.chatId)}`, "groups", badge(entry.enabled ? "Enabled" : "Disabled", entry.enabled ? "good" : "")))) + more(shown.length);
+}
+function updatePicker() {
+  document.getElementById("picker-status").innerHTML = pickerStatus(context);
+  syncClosingConfirmation();
 }
 function groupDetail(entry, sender) {
   return back("Groups", `groups/${enc(sender.accountId)}`) + heading(entry.title) +
-    group([row("Telegram account", accountName(sender), `account/${enc(sender.accountId)}`, "accounts"), row("Group posting", entry.enabled ? "Enabled" : "Off", null, "groups")]) +
-    button(entry.enabled ? "Disable group posting" : "Enable group posting", { action: "toggle-group", value: entry.enabled ? "off" : "on", style: entry.enabled ? "danger" : "primary" }) +
-    (paidPlan() ? section("Custom group message", `<form class="card panel stack" data-form="override">
+    `<div class="group">
+      ${row("Sender account", accountName(sender), `account/${enc(sender.accountId)}`, "accounts")}
+      <div class="row"><div class="row-copy"><strong>Group posting</strong><small>${entry.enabled ? "Enabled" : "Off"}</small></div>
+        ${button(entry.enabled ? "Disable posting" : "Enable posting", { action: "toggle-group", value: entry.enabled ? "off" : "on", style: entry.enabled ? "danger" : "primary" })}
+      </div>
+    </div>` +
+    (paidPlan() ? section("Custom group message", `<form class="form-panel stack" data-form="override">
       <label class="field">Message<textarea name="message" maxlength="4096" placeholder="Use the campaign post"${sender.status !== "active" ? " disabled" : ""}>${html(entry.messageOverride || "")}</textarea></label>
       <p class="hint">This message replaces the campaign post for this account and group. Clear it to use the campaign post again.</p>
       <button class="action primary" type="submit" ${sender.status !== "active" ? "disabled" : ""}>Save message</button>
@@ -338,8 +457,7 @@ function groupDetail(entry, sender) {
 function accountList() {
   const slots = state.overview.limits.accounts;
   const occupied = state.accounts.filter((entry) => ["active", "connecting"].includes(entry.status)).length;
-  return heading("Accounts", refresh) +
-    (occupied < slots ? button("Connect account", { to: "login", glyph: "plus", style: "primary" }) : "") +
+  return heading("Accounts", `<div class="header-actions">${occupied < slots ? button("Connect account", { to: "login", glyph: "plus", style: "primary" }) : ""}${refresh}</div>`) +
     `<p class="hint">${activeAccounts().length} connected · ${slots} plan slots</p>` +
     (state.accounts.length ? group(state.accounts.map((entry) => row(accountName(entry), entry.displayName ? entry.phone : "",
       `account/${enc(entry.accountId)}`, "accounts", badge(accountStatus(entry.status), entry.status === "active" ? "good" : "warn"))))
@@ -348,9 +466,11 @@ function accountList() {
 function accountDetail(item, restorable) {
   const id = enc(item.accountId);
   return back("Accounts", "accounts") + heading(accountName(item)) +
-    group([row("Status", accountStatus(item.status), null, "accounts"), ...(item.displayName && item.phone ? [row("Phone", item.phone)] : [])]) +
+    `<div class="account-meta">${badge(accountStatus(item.status), item.status === "active" ? "good" : "warn")}
+      ${item.displayName && item.phone ? `<small>${html(item.phone)}</small>` : ""}
+    </div>` +
     (item.status === "active" ? group([row("Manage groups", "", `groups/${id}`, "groups")]) : "") +
-    `<div class="stack">
+    `<div class="actions-inline">
       ${restorable ? button("Restore saved session", { action: "restore", style: "primary" }) : ""}
       ${item.status === "logged_out" && item.phone ? button("Reconnect with a code", { to: `login/${id}`, style: restorable ? "secondary" : "primary" }) : ""}
       ${item.status === "connecting" ? button("Cancel pending login", { action: "cancel-pending-login" }) : ""}
@@ -367,7 +487,7 @@ function loginPage(item) {
     : step === "code" ? '<label class="field">Login code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]+" required></label><p class="hint">Enter the code Telegram sent to the account you’re connecting.</p>'
     : '<label class="field">Telegram password<input name="password" type="password" autocomplete="current-password" required></label><p class="hint">This sender has two-step verification enabled.</p>';
   return (!login ? back("Accounts", item ? `account/${enc(item.accountId)}` : "accounts") : "") + heading(title) +
-    `<form class="card panel stack" data-form="login">${field}
+    `<form class="form-panel stack" data-form="login">${field}
       <button class="action primary" type="submit">${step === "phone" ? "Send login code" : "Verify & connect"}</button>
       ${login ? button("Cancel login", { action: "cancel-login" }) : ""}
     </form>`;
@@ -376,17 +496,22 @@ function logEntry(item) {
   const label = { sent: "Sent", failed: "Failed", pending: "Queued", claimed: "Sending", retry: "Retrying", skipped: "Skipped" }[item.status] || item.status;
   const reason = item.error?.replace(/^(?:Error: |TDLibError: )+/, "");
   const tone = item.status === "sent" ? "good" : item.status === "failed" ? "bad" : item.status === "retry" ? "warn" : "";
+  const timestamp = item.sentAt || item.createdAt;
   return `<article class="activity-entry">
-    <div class="split"><strong>${html(item.destination || "Unavailable group")}</strong>${badge(label, tone)}</div>
-    <small>${html(item.campaign)} · ${html(accountName(account(item.accountId)))} · ${html(date(item.sentAt || item.createdAt))}</small>
+    <div class="split"><strong>${html(item.destination || "Unavailable group")}</strong><time datetime="${html(timestamp)}">${html(date(timestamp))}</time></div>
+    <div class="activity-meta">${badge(label, tone)}<small>${html(item.campaign)} · ${html(accountName(account(item.accountId)))}</small></div>
     ${item.status === "retry" && item.nextAttemptAt ? `<small>Next attempt · ${html(date(item.nextAttemptAt))}</small>` : ""}
     ${reason ? `<details><summary>Delivery details</summary><p class="hint">${html(reason)}</p></details>` : ""}
   </article>`;
 }
 function activityPage(result, campaign) {
   return (campaign ? back("Campaign", `campaign/${campaign.id}`) : "") + heading("Activity", refresh) +
-    (campaign ? `<p class="hint">${html(campaign.name)}</p>` : "") +
-    segments("Delivery status", state.activityFilter, [["all", "All"], ["sent", "Sent"], ["issues", "Issues"]]) +
+    `<div class="list-tools"><label class="field">Campaign
+      <select data-change="activity-campaign"><option value="">All campaigns</option>
+        ${state.campaigns.map((item) => `<option value="${item.id}" ${campaign?.id === item.id ? "selected" : ""}>${html(item.name)}</option>`).join("")}
+      </select></label>
+      ${segments("Delivery status", state.activityFilter, [["all", "All"], ["sent", "Sent"], ["queued", "Queued"], ["issues", "Issues"]])}
+    </div>` +
     (result.data.length ? `<div id="activity-results" class="group">${result.data.map(logEntry).join("")}</div>`
       : empty("No deliveries to show", state.activityFilter === "all" ? "Scheduled sends appear here as they’re processed." : "Choose All to see other delivery statuses.")) +
     (result.next ? button("Load earlier deliveries", { action: "older", value: result.next }) : "");
@@ -403,15 +528,27 @@ function planPage() {
 
 let renderCount = 0;
 let context = {};
+function formValues() {
+  const form = screen.querySelector('form[data-form]:not([data-form="login"])');
+  return form ? JSON.stringify([...new FormData(form)]) : null;
+}
+function hasFormChanges() {
+  return Boolean(context.formValues && context.formValues !== formValues());
+}
+function syncClosingConfirmation() {
+  if (state.login || hasSelectionChanges() || hasFormChanges()) telegram?.enableClosingConfirmation?.();
+  else telegram?.disableClosingConfirmation?.();
+}
 function refreshResults() {
   const results = document.getElementById("results");
   if (results) results.innerHTML = route()[0] === "campaigns" ? campaignResults() : groupResults(context);
 }
 async function render(focus = false) {
   const turn = ++renderCount;
+  screen.inert = true;
   const [page, rawId, rawDetail] = route();
   let content;
-  const nextContext = {};
+  const nextContext = { route: route().join("/") };
   try {
     const id = rawId ? decodeURIComponent(rawId) : "";
     const item = state.campaigns.find((entry) => entry.id === Number(id));
@@ -443,10 +580,16 @@ async function render(focus = false) {
         Object.assign(nextContext, { groups, targets, selectedAccount });
         if (page === "group") {
           const target = groups.find((entry) => entry.chatId === decodeURIComponent(rawDetail || ""));
-          if (!target || selectedAccount.accountId !== id) throw new Error("This group is unavailable.");
+          if (!target || selectedAccount?.accountId !== id) throw new Error("This group is unavailable.");
           nextContext.group = target;
           content = groupDetail(target, selectedAccount);
-        } else content = groupDirectory(nextContext);
+        } else {
+          if (item && selectedAccount) {
+            const saved = membership(targets, selectedAccount.accountId);
+            nextContext.picker = { saved, selected: new Set(saved) };
+          }
+          content = groupDirectory(nextContext);
+        }
         break;
       }
       case "activity": content = activityPage(await requestActivity(id), item); break;
@@ -459,6 +602,9 @@ async function render(focus = false) {
   if (turn !== renderCount) return;
   context = nextContext;
   screen.innerHTML = content;
+  context.formValues = formValues();
+  syncClosingConfirmation();
+  screen.inert = false;
   shellNavigation();
   refreshResults();
   if (focus) screen.focus({ preventScroll: true });
@@ -486,7 +632,7 @@ async function confirmAction(title, message, label, danger = false) {
   dialog.remove();
   return accepted;
 }
-async function work(control, task, restore = true) {
+async function work(control, task) {
   if (state.busy) return;
   state.busy = true;
   const originallyDisabled = control?.disabled;
@@ -495,7 +641,6 @@ async function work(control, task, restore = true) {
   showFeedback("");
   try { await task(); }
   catch (error) {
-    if (restore && control?.type === "checkbox") control.checked = !control.checked;
     showFeedback(errorMessage(error), true);
   } finally {
     if (control) control.disabled = originallyDisabled;
@@ -505,7 +650,7 @@ async function work(control, task, restore = true) {
 }
 async function updated(message, to) {
   await refreshState();
-  if (to) go(to, true);
+  if (to) await go(to, true);
   else await render();
   showFeedback(message);
 }
@@ -537,21 +682,30 @@ screen.addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
   const values = Object.fromEntries(new FormData(form));
-  const [page, id] = route();
+  const [, id] = route();
   void work(event.submitter, async () => {
     switch (form.dataset.form) {
       case "login": return submitLogin(values, id);
       case "create": {
-        const draft = await data("/campaigns", "POST", { ...values, intervalSeconds: 3600 });
+        const { minutes, ...post } = values;
+        const draft = await data("/campaigns", "POST", { ...post, intervalSeconds: Math.round(Number(minutes) * 60) });
+        context.formValues = formValues();
         return updated("Draft saved.", `targeting/${draft.id}`);
       }
       case "timing": {
-        await api(campaignPath(id), "PATCH", { intervalSeconds: Math.round(Number(values.minutes) * 60) });
-        return updated("Frequency saved.", `campaign/${id}`);
+        await api(campaignPath(id), "PATCH", {
+          intervalSeconds: Math.round(Number(values.minutes) * 60),
+          dailyLimit: Number(values.dailyLimit),
+          accountCooldownSeconds: Number(values.accountCooldownSeconds),
+          groupCooldownSeconds: Number(values.groupCooldownSeconds),
+        });
+        context.formValues = formValues();
+        return updated("Delivery settings saved.", `campaign/${id}`);
       }
       case "edit": {
         if (values.message) await api(`${campaignPath(id)}/text`, "PUT", { message: values.message, name: values.name });
         else await api(campaignPath(id), "PATCH", { name: values.name });
+        context.formValues = formValues();
         return updated("Campaign saved.", `campaign/${id}`);
       }
       case "override": {
@@ -562,33 +716,54 @@ screen.addEventListener("submit", (event) => {
   });
 });
 screen.addEventListener("input", (event) => {
+  if (context.formValues) syncClosingConfirmation();
+  if (event.target.matches("[data-compose]")) {
+    const message = event.target.value;
+    for (const preview of screen.querySelectorAll("[data-post-preview]")) preview.textContent = message || "Your post will appear here.";
+    for (const count of screen.querySelectorAll("[data-character-count]")) count.textContent = `${number(message.length)} / 4,096`;
+  }
   if (event.target.id !== "search") return;
   state.search = event.target.value;
   state.visible = 30;
   refreshResults();
 });
-screen.addEventListener("change", (event) => {
+screen.addEventListener("click", (event) => {
+  const toggle = event.target.closest("[data-compose-toggle]");
+  if (!toggle || state.busy) return;
+  const visible = toggle.getAttribute("aria-pressed") !== "true";
+  toggle.setAttribute("aria-pressed", String(visible));
+  toggle.textContent = visible ? "Keep writing" : "Preview";
+  document.getElementById("compose-preview").hidden = !visible;
+  document.getElementById("compose-message").hidden = visible;
+});
+screen.addEventListener("invalid", (event) => {
+  const toggle = screen.querySelector('[data-compose-toggle][aria-pressed="true"]');
+  if (event.target.id === "compose-message" && toggle) toggle.click();
+}, true);
+screen.addEventListener("change", async (event) => {
   const target = event.target;
   const [page, id] = route();
-  const change = target.dataset.change;
-  if (change === "group-account") {
-    if (!state.busy) go(page === "targeting" ? `targeting/${id}/${enc(target.value)}` : `groups/${enc(target.value)}`, true);
+  if (target.dataset.change === "group-account") {
+    const accountId = target.value;
+    target.value = context.selectedAccount.accountId;
+    if (!state.busy) await go(page === "targeting" ? `targeting/${id}/${enc(accountId)}` : `groups/${enc(accountId)}`, true);
     return;
   }
-  if (change !== "target") return;
+  if (target.dataset.change === "activity-campaign") {
+    if (!state.busy) await go(target.value ? `activity/${target.value}` : "activity", true);
+    return;
+  }
+  if (target.dataset.change !== "target") return;
   if (state.busy) { target.checked = !target.checked; return; }
-  void work(target, async () => {
-    const selected = target.checked;
-    const accountId = context.selectedAccount.accountId;
-    if (selected) {
-      const result = await data(`${campaignPath(id)}/select-groups`, "POST", { accountId, chatIds: [target.value] });
-      if (!result.selected) throw new Error("This account can’t post to that group. Sync groups to check access.");
-    } else {
-      await api(`${campaignPath(id)}/targets/${enc(target.value)}`, "PATCH", { accountId, enabled: false });
-    }
-    await updated(selected ? "Group selected." : "Group removed from this campaign.");
-    [...screen.querySelectorAll('[data-change="target"]')].find((entry) => entry.value === target.value)?.focus({ preventScroll: true });
-  });
+  if (target.checked) context.picker.selected.add(target.value);
+  else context.picker.selected.delete(target.value);
+  updatePicker();
+  if (state.groupFilter !== "all") {
+    const index = [...screen.querySelectorAll('[data-change="target"]')].indexOf(target);
+    refreshResults();
+    const remaining = screen.querySelectorAll('[data-change="target"]');
+    (remaining[Math.min(index, remaining.length - 1)] || screen.querySelector("#search"))?.focus({ preventScroll: true });
+  }
 });
 
 document.addEventListener("click", (event) => {
@@ -610,7 +785,13 @@ document.addEventListener("click", (event) => {
   if (action === "filter") {
     if (page === "campaigns") state.campaignFilter = value;
     else if (page === "activity") state.activityFilter = value;
-    else state.groupFilter = value;
+    else {
+      state.groupFilter = value;
+      state.visible = 30;
+      for (const filter of screen.querySelectorAll('[data-action="filter"]')) filter.setAttribute("aria-pressed", String(filter === control));
+      refreshResults();
+      return;
+    }
     state.visible = 30;
     void render().then(() => screen.querySelector(`[data-action="filter"][aria-pressed="true"]`)?.focus({ preventScroll: true }));
     return;
@@ -623,17 +804,32 @@ document.addEventListener("click", (event) => {
     switch (action) {
       case "refresh": await refreshState(); return render(true);
       case "sync":
+        if (hasSelectionChanges() && !await confirmAction("Sync and discard changes?", "Save your selection first if you want to keep these changes.", "Discard & sync", true)) return;
         await api("/groups/sync", "POST", { accountId: selectedAccount.accountId });
         return updated("Telegram groups synced.");
-      case "select-all": {
-        if (!await confirmAction("Select all groups?", "IOAds will check posting access and add available groups from this account. If this campaign is scheduled, new destinations can receive future sends.", "Select groups")) return;
-        const result = await data(`${campaign}/select-groups`, "POST", { accountId: selectedAccount.accountId });
-        return updated(`${countText(result.selected)} selected${result.skipped ? ` · ${result.skipped} unavailable` : ""}.`);
+      case "select-matches":
+      case "clear-matches":
+        for (const { chatId } of matchingGroups(context)) {
+          if (action === "select-matches") context.picker.selected.add(chatId);
+          else context.picker.selected.delete(chatId);
+        }
+        refreshResults();
+        updatePicker();
+        return;
+      case "save-selection": {
+        const changes = selectionChanges();
+        const added = new Set(changes.add);
+        const enablesPosting = context.groups.some((group) => !group.enabled && added.has(group.chatId));
+        const running = context.item.status === "scheduled";
+        const details = [
+          running ? "The new destinations will apply to future rounds." : "",
+          enablesPosting ? "Adding a group with posting off will also enable posting for that sender." : "",
+        ].filter(Boolean).join(" ");
+        if (details && !await confirmAction(running ? "Update a running campaign?" : "Enable posting for added groups?", details, "Save selection")) return;
+        await api(`${campaign}/selection`, "PATCH", { accountId: selectedAccount.accountId, ...changes });
+        context.picker.saved = new Set(context.picker.selected);
+        return updated("Group selection saved.");
       }
-      case "clear-groups":
-        if (!await confirmAction("Clear this account’s selection?", "This removes the destinations from this campaign for the selected account.", "Clear selection", true)) return;
-        await api(`${campaign}/clear-groups`, "POST", { accountId: selectedAccount.accountId });
-        return updated("Selection cleared.");
       case "toggle-group":
         if (value === "off" && !await confirmAction("Disable group posting?", "Campaigns using this account will stop sending to this group.", "Disable posting", true)) return;
         await api(groupPath(selectedAccount.accountId, context.group.chatId), "PATCH", { enabled: value === "on" });
@@ -689,7 +885,13 @@ document.addEventListener("click", (event) => {
 });
 window.addEventListener("popstate", () => {
   if (state.login) { history.pushState(null, "", "#login"); showFeedback("Finish or cancel this account login before leaving.", true); }
-  else if (state.overview) { state.search = ""; state.visible = 30; void render(true); }
+  else if (state.overview && (hasSelectionChanges() || hasFormChanges())) {
+    const destination = route().join("/");
+    if (destination !== context.route) {
+      history.pushState(null, "", `#${context.route}`);
+      void go(destination, true);
+    }
+  } else if (state.overview) { state.search = ""; state.visible = 30; state.groupFilter = "all"; void render(true); }
 });
 
 async function boot() {
