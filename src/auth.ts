@@ -43,12 +43,36 @@ export function verifyInitData(initData: string, botToken: string, maxAgeSec = 3
   }
 }
 
+export function standaloneWorkspace(db: Database.Database, initData: string) {
+  const user = verifyInitData(initData, config.botToken);
+  if (!user) return null;
+  return db.prepare(`SELECT u.tenantId,u.telegramId,u.blocked,u.forceJoined,t.state,t.suspendReason
+    FROM localUsers u JOIN tenants t ON t.tenantId=u.tenantId AND t.ownerId=u.telegramId
+    WHERE u.telegramId=? AND t.productId='ads-standalone'`).get(user.id) as
+    { tenantId: string; telegramId: number; blocked: number; forceJoined: number; state: string; suspendReason: string | null } | undefined;
+}
+
+export function standaloneAccessIssue(workspace: NonNullable<ReturnType<typeof standaloneWorkspace>>): string | null {
+  if (workspace.blocked || ["cancelled", "purged"].includes(workspace.state) || workspace.suspendReason === "blocked") return "Your IOAds access is blocked.";
+  if (!workspace.forceJoined) return "Open the IOAds bot and complete the group membership check.";
+  return null;
+}
+
 export function ownerAuth(db: Database.Database) {
   return (req: OwnerRequest, res: Response, next: NextFunction): void => {
     const tenantId = Array.isArray(req.params.tenantId) ? req.params.tenantId[0] : req.params.tenantId;
     const standaloneOwner = tenantId ? db.prepare("SELECT telegramId FROM localUsers WHERE tenantId = ?").get(tenantId) as { telegramId: number } | undefined : undefined;
     if (standaloneOwner) {
-      res.status(401).json({ error: "use the Telegram bot controls" });
+      const workspace = standaloneWorkspace(db, req.header("x-telegram-init-data") ?? "");
+      if (!workspace || workspace.tenantId !== tenantId) {
+        res.status(401).json({ error: "Open the Mini App from your IOAds bot chat." });
+        return;
+      }
+      const issue = standaloneAccessIssue(workspace);
+      if (issue) { res.status(403).json({ error: issue }); return; }
+      req.ownerId = workspace.telegramId;
+      req.tenantId = workspace.tenantId;
+      next();
       return;
     }
     const tenant = tenantId ? getTenant(db, tenantId) : undefined;

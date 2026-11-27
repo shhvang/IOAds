@@ -57,21 +57,29 @@ export function registerAdminBot(bot: Bot, db: Database.Database, onUserBlocked?
   async function dashboard(ctx: Context): Promise<unknown> {
     setFlow(null);
     const users = n(db, "SELECT COUNT(*) AS n FROM localUsers");
-    const blockedUsers = n(db, "SELECT COUNT(*) AS n FROM localUsers WHERE blocked=1");
-    const tenants = n(db, "SELECT COUNT(*) AS n FROM tenants");
     const connected = n(db, "SELECT COUNT(*) AS n FROM accounts WHERE status='active' AND session IS NOT NULL");
     const scheduled = n(db, "SELECT COUNT(*) AS n FROM campaigns WHERE status='scheduled'");
     const sent = n(db, "SELECT COUNT(*) AS n FROM deliveries WHERE status='sent' AND sentAt>=date('now')");
     const workers = workerPoolStatus();
     const scheduler = schedulerProcessStatus();
-    const ongoing = n(db, "SELECT COUNT(*) AS n FROM adminBroadcasts WHERE status IN ('running','paused')");
-    return render(ctx, `<h2>IOAds admin</h2><p>Service overview</p><table compact><tr><td>Bot users</td><td>${users}</td></tr><tr><td>Blocked users</td><td>${blockedUsers}</td></tr><tr><td>Tenants</td><td>${tenants}</td></tr><tr><td>Connected accounts</td><td>${connected}</td></tr><tr><td>Scheduled campaigns</td><td>${scheduled}</td></tr><tr><td>Campaign sends today</td><td>${sent}</td></tr><tr><td>Scheduler</td><td>${scheduler.running ? "Running" : "Down"}</td></tr><tr><td>Sender workers</td><td>${workers.filter((w) => w.running).length} / ${workers.length}</td></tr><tr><td>Active broadcasts</td><td>${ongoing}</td></tr></table><p>Rental feed: ${e(date(lastFeedSyncAt()))}</p>`, [
-      [button("Users & premium", "a:users:0", "primary", "people"), button("Tenants", "a:tenants:0", undefined, "people")],
-      [button("Accounts", "a:accounts:0"), button("Campaigns", "a:campaigns:0")],
-      [button("All groups", "a:directory:0", "primary"), button("Export group links", "a:exportgroups")],
-      [button("Broadcasts", "a:broadcasts:0", undefined, "megaphone"), button("Audit", "a:audit:0")],
-      [button("Refresh", "a:home", "link", "refresh")],
-      [back("home", "Public home")],
+    const workersOnline = workers.filter((worker) => worker.running).length;
+    return render(ctx, `<h2>IOAds admin</h2><table compact><tr><td>Sent today</td><td>${sent}</td></tr><tr><td>Scheduled campaigns</td><td>${scheduled}</td></tr><tr><td>Connected accounts</td><td>${connected}</td></tr><tr><td>Bot users</td><td>${users}</td></tr></table><p>Scheduler ${scheduler.running ? "running" : "down"} · ${workersOnline}/${workers.length} workers online</p>`, [
+      [button("Bot users", "a:users:0", "primary", "people"), button("Tenants", "a:tenants:0", undefined, "people")],
+      [button("Campaigns", "a:campaigns:0"), button("Accounts", "a:accounts:0")],
+      [button("All groups", "a:directory:0"), button("Broadcasts", "a:broadcasts:0", undefined, "megaphone")],
+      [button("Service details", "a:service", "link"), button("Refresh", "a:home", "link", "refresh")],
+      [back("home", "Bot home")],
+    ]);
+  }
+
+  async function service(ctx: Context): Promise<unknown> {
+    const workers = workerPoolStatus();
+    const scheduler = schedulerProcessStatus();
+    const tenants = n(db, "SELECT COUNT(*) AS n FROM tenants");
+    const blocked = n(db, "SELECT COUNT(*) AS n FROM localUsers WHERE blocked=1");
+    const broadcasts = n(db, "SELECT COUNT(*) AS n FROM adminBroadcasts WHERE status IN ('running','paused')");
+    return render(ctx, `<h2>Service details</h2><table compact><tr><td>Tenants</td><td>${tenants}</td></tr><tr><td>Blocked bot users</td><td>${blocked}</td></tr><tr><td>Active broadcasts</td><td>${broadcasts}</td></tr><tr><td>Scheduler</td><td>${scheduler.running ? "Running" : "Down"}</td></tr><tr><td>Sender workers</td><td>${workers.filter((worker) => worker.running).length} / ${workers.length}</td></tr></table><p>Last rental sync · ${e(date(lastFeedSyncAt()))}</p>`, [
+      [button("Audit history", "a:audit:0")], nav(),
     ]);
   }
 
@@ -421,6 +429,7 @@ export function registerAdminBot(bot: Bot, db: Database.Database, onUserBlocked?
     await ctx.answerCallbackQuery();
     let m: RegExpMatchArray | null;
     if (data === "a:home") return dashboard(ctx);
+    if (data === "a:service") return service(ctx);
     if ((m = data.match(/^a:users:(\d+)$/))) return users(ctx, Number(m[1]));
     if ((m = data.match(/^a:u:(\d+)$/))) return showUser(ctx, Number(m[1]));
     if ((m = data.match(/^a:tenants:(\d+)$/))) return tenants(ctx, Number(m[1]));

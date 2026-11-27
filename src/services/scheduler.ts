@@ -5,10 +5,11 @@ import { adapterFor } from "./account.js";
 import type { TelegramAdapter } from "../telegram.js";
 import { standalonePostingIssue, tierRank } from "./plans.js";
 import { tenantLimits } from "./limits.js";
+import { senderHoldApplies } from "./campaigns.js";
 
 const LEASE_MS = 120_000;
 type Delivery = { id: number; tenantId: string; campaignId: number; accountId: string; chatId: string; attempts: number;
-  message: string; messageEntities: string; messageOverride: string | null; sourceChatId: string | null;
+  postRevision: number; message: string; messageEntities: string; messageOverride: string | null; sourceChatId: string | null;
   sourceMessageId: number | null; inlineMode: number; contentKind: string; richContent: string | null; richMessage: string | null;
   inlineOptions: string | null; tierCode: string; productId: string; groupCooldownSeconds: number;
   accountCooldownSeconds: number; lastSentAt: string | null };
@@ -38,8 +39,9 @@ function planDeliveries(db: Database.Database): void {
     const inserted = db.prepare(`INSERT OR IGNORE INTO deliveries (tenantId,campaignId,chatId,accountId,occurrenceKey,status,attempts,nextAttemptAt,createdAt)
       SELECT ct.tenantId,ct.campaignId,ct.chatId,ct.accountId,? || ':' || ct.accountId || ':' || ct.chatId,'pending',0,?,?
       FROM campaignTargets ct JOIN groups g ON g.tenantId=ct.tenantId AND g.accountId=ct.accountId AND g.chatId=ct.chatId
-      JOIN accounts a ON a.tenantId=ct.tenantId AND a.accountId=ct.accountId JOIN tenants t ON t.tenantId=ct.tenantId
+      JOIN accounts a ON a.tenantId=ct.tenantId AND a.accountId=ct.accountId JOIN tenants t ON t.tenantId=ct.tenantId JOIN campaigns c ON c.id=ct.campaignId
       WHERE ct.campaignId=? AND ct.tenantId=? AND ct.enabled=1 AND g.enabled=1 AND g.chatKind='group' AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId IS NOT NULL AND a.telegramUserId!=t.ownerId
+      AND NOT ${senderHoldApplies}
       AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.campaignId=ct.campaignId AND d.accountId=ct.accountId AND d.status IN ('pending','retry','claimed') AND d.occurrenceKey NOT LIKE ? || ':%')`)
       .run(occurrence, time, time, id, c.tenantId, occurrence);
     console.log(`[planner] campaign ${id}: planned ${inserted.changes} deliveries`);
@@ -50,7 +52,7 @@ function planDeliveries(db: Database.Database): void {
 function claimDelivery(db: Database.Database): Delivery | "deferred" | null {
   return db.transaction(() => {
     const time = now();
-    const candidate = db.prepare("SELECT d.id,d.tenantId,d.campaignId,c.dailyLimit FROM deliveries d JOIN campaigns c ON c.id=d.campaignId JOIN tenants t ON t.tenantId=d.tenantId JOIN accounts a ON a.tenantId=d.tenantId AND a.accountId=d.accountId JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId JOIN campaignTargets ct ON ct.campaignId=d.campaignId AND ct.accountId=d.accountId AND ct.chatId=d.chatId LEFT JOIN localUsers u ON u.tenantId=d.tenantId WHERE d.status IN ('pending','retry') AND (d.nextAttemptAt IS NULL OR d.nextAttemptAt<=?) AND c.status='scheduled' AND t.state='active' AND t.runtime='service' AND COALESCE(t.suspendReason,'')!='blocked' AND (u.forceJoined IS NULL OR u.forceJoined=1) AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId IS NOT NULL AND a.telegramUserId!=t.ownerId AND (a.sendAfter IS NULL OR a.sendAfter<=?) AND g.enabled=1 AND g.chatKind='group' AND ct.enabled=1 AND NOT EXISTS (SELECT 1 FROM deliveries active WHERE active.accountId=d.accountId AND active.status='claimed') AND NOT EXISTS (SELECT 1 FROM adminBroadcastTargets active WHERE active.accountId=d.accountId AND active.status='claimed') AND NOT EXISTS (SELECT 1 FROM adminBroadcastTargets priority JOIN adminBroadcasts b ON b.id=priority.broadcastId WHERE priority.accountId=d.accountId AND priority.status IN ('pending','retry') AND (priority.nextAttemptAt IS NULL OR priority.nextAttemptAt<=?) AND b.status='running') ORDER BY d.nextAttemptAt,d.id LIMIT 1")
+    const candidate = db.prepare(`SELECT d.id,d.tenantId,d.campaignId,c.dailyLimit FROM deliveries d JOIN campaigns c ON c.id=d.campaignId JOIN tenants t ON t.tenantId=d.tenantId JOIN accounts a ON a.tenantId=d.tenantId AND a.accountId=d.accountId JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId JOIN campaignTargets ct ON ct.campaignId=d.campaignId AND ct.accountId=d.accountId AND ct.chatId=d.chatId LEFT JOIN localUsers u ON u.tenantId=d.tenantId WHERE d.status IN ('pending','retry') AND (d.nextAttemptAt IS NULL OR d.nextAttemptAt<=?) AND c.status='scheduled' AND t.state='active' AND t.runtime='service' AND COALESCE(t.suspendReason,'')!='blocked' AND (u.forceJoined IS NULL OR u.forceJoined=1) AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId IS NOT NULL AND a.telegramUserId!=t.ownerId AND (a.sendAfter IS NULL OR a.sendAfter<=?) AND g.enabled=1 AND g.chatKind='group' AND ct.enabled=1 AND NOT ${senderHoldApplies} AND NOT EXISTS (SELECT 1 FROM deliveries active WHERE active.accountId=d.accountId AND active.status='claimed') AND NOT EXISTS (SELECT 1 FROM adminBroadcastTargets active WHERE active.accountId=d.accountId AND active.status='claimed') AND NOT EXISTS (SELECT 1 FROM adminBroadcastTargets priority JOIN adminBroadcasts b ON b.id=priority.broadcastId WHERE priority.accountId=d.accountId AND priority.status IN ('pending','retry') AND (priority.nextAttemptAt IS NULL OR priority.nextAttemptAt<=?) AND b.status='running') ORDER BY d.nextAttemptAt,d.id LIMIT 1`)
       .get(time, time, time) as { id: number; tenantId: string; campaignId: number; dailyLimit: number } | undefined;
     if (!candidate) { console.log(`[claimer] no claimable deliveries`); return null; }
     const limits = tenantLimits(db, candidate.tenantId);
@@ -70,7 +72,7 @@ function claimDelivery(db: Database.Database): Delivery | "deferred" | null {
     }
     console.log(`[claimer] claimed delivery ${candidate.id} (campaign ${candidate.campaignId})`);
     db.prepare("UPDATE deliveries SET status='claimed',attempts=attempts+1,claimedAt=?,error=NULL WHERE id=?").run(time, candidate.id);
-    return db.prepare("SELECT d.id,d.tenantId,d.campaignId,d.accountId,d.chatId,d.attempts,c.message,c.messageEntities,c.sourceChatId,c.sourceMessageId,c.inlineMode,c.contentKind,c.richContent,c.richMessage,c.inlineOptions,c.groupCooldownSeconds,c.accountCooldownSeconds,g.messageOverride,g.lastSentAt,t.tierCode,t.productId FROM deliveries d JOIN campaigns c ON c.id=d.campaignId JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId JOIN tenants t ON t.tenantId=d.tenantId WHERE d.id=?")
+    return db.prepare("SELECT d.id,d.tenantId,d.campaignId,d.accountId,d.chatId,d.attempts,c.postRevision,c.message,c.messageEntities,c.sourceChatId,c.sourceMessageId,c.inlineMode,c.contentKind,c.richContent,c.richMessage,c.inlineOptions,c.groupCooldownSeconds,c.accountCooldownSeconds,g.messageOverride,g.lastSentAt,t.tierCode,t.productId FROM deliveries d JOIN campaigns c ON c.id=d.campaignId JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId JOIN tenants t ON t.tenantId=d.tenantId WHERE d.id=?")
       .get(candidate.id) as Delivery;
   })();
 }
@@ -141,8 +143,18 @@ async function deliver(db: Database.Database, d: Delivery, getAdapter: (tenantId
       if (unauthorizedSession)
         db.prepare("UPDATE accounts SET status='logged_out',session=NULL,updatedAt=? WHERE tenantId=? AND accountId=? AND status='active'")
           .run(now(), d.tenantId, d.accountId);
-      if (String(error).includes("needs Premium to send custom emoji"))
-        db.prepare("UPDATE campaignTargets SET enabled=0,updatedAt=? WHERE campaignId=? AND accountId=?").run(now(), d.campaignId, d.accountId);
+      if (String(error).includes("needs Premium to send custom emoji")) {
+        const hold = db.prepare(`INSERT OR IGNORE INTO campaignSenderHolds (tenantId,campaignId,accountId)
+          SELECT tenantId,id,? FROM campaigns WHERE tenantId=? AND id=? AND postRevision=?
+          AND EXISTS (SELECT 1 FROM accounts WHERE tenantId=? AND accountId=?)`)
+          .run(d.accountId, d.tenantId, d.campaignId, d.postRevision, d.tenantId, d.accountId);
+        if (hold.changes) db.prepare(`UPDATE deliveries SET status='skipped',nextAttemptAt=NULL,error=?
+          WHERE campaignId=? AND accountId=? AND status IN ('pending','retry')
+          AND NOT EXISTS (SELECT 1 FROM groups g JOIN tenants t ON t.tenantId=g.tenantId
+            WHERE g.tenantId=deliveries.tenantId AND g.accountId=deliveries.accountId AND g.chatId=deliveries.chatId
+            AND t.tierCode IN ('pro','business') AND COALESCE(g.messageOverride,'')!='')`)
+          .run("Sender needs Telegram Premium for this post", d.campaignId, d.accountId);
+      }
       if (delay !== null && /FLOOD|retry.after|wait(?: of)?\s+\d+/i.test(String(error)))
         db.prepare("UPDATE accounts SET sendAfter=? WHERE tenantId=? AND accountId=?")
           .run(new Date(Date.now() + delay * 1000).toISOString(), d.tenantId, d.accountId);

@@ -9,7 +9,8 @@ import { applyDesired, getTenant } from "./rental/store.js";
 import { tierRank } from "./services/plans.js";
 import { setGroup, syncGroups } from "./services/groups.js";
 import { createCampaign, addTarget, clearTargets, saveCampaignPost, selectAllTargets, setCampaignStatus } from "./services/campaigns.js";
-import { FakeTelegramAdapter } from "./telegram.js";
+import { FakeTelegramAdapter, standardEmojiCopy, withStandardEmoji } from "./telegram.js";
+import type * as Td from "tdlib-types";
 import { setAdapterForTest, loginStart, loginComplete, cancelLogin, deleteAccount, canRestoreAccount, restoreAccount, logout } from "./services/account.js";
 import { runSchedulerOnce } from "./services/scheduler.js";
 import { ownerAuth } from "./auth.js";
@@ -31,6 +32,23 @@ import type { AddressInfo } from "node:net";
 const db = openDb(":memory:");
 assert.equal(richHtml("<unsafe>&", [[button("Select all", "alltargets:1:0", "success")]]), "<p>&lt;unsafe&gt;&amp;</p><tg-button-row><tg-button type=\"callback_data\" data=\"alltargets:1:0\" style=\"success\">Select all</tg-button></tg-button-row>");
 assert.match(richHtml("Groups", [[button("Back", "home", "link", "back")]]), /<tg-emoji emoji-id="5877629862306385808">◀️<\/tg-emoji> Back/);
+const formatted: Td.formattedText = { _: "formattedText", text: "👋 Hello", entities: [
+  { _: "textEntity", offset: 0, length: 2, type: { _: "textEntityTypeCustomEmoji", custom_emoji_id: "1234" } },
+  { _: "textEntity", offset: 3, length: 5, type: { _: "textEntityTypeBold" } },
+] };
+const fallbackText = { ...formatted, entities: formatted.entities.slice(1) };
+assert.deepEqual(withStandardEmoji(formatted), fallbackText);
+assert.equal(formatted.entities.length, 2);
+const preview: Td.linkPreviewOptions = { _: "linkPreviewOptions", is_disabled: true, url: "", force_small_media: false, force_large_media: false, show_above_text: false };
+assert.deepEqual(standardEmojiCopy({ _: "messageText", text: formatted, link_preview_options: preview }, 10, 20), {
+  _: "inputMessageText", text: fallbackText, link_preview_options: preview,
+});
+const archivedPhoto = { _: "messagePhoto", caption: formatted, show_caption_above_media: true } as Td.messagePhoto;
+assert.deepEqual(standardEmojiCopy(archivedPhoto, 10, 20), {
+  _: "inputMessageForwarded", from_chat_id: 10, message_id: 20,
+  copy_options: { _: "messageCopyOptions", send_copy: true, replace_caption: true, new_caption: fallbackText, new_show_caption_above_media: true },
+});
+assert.match(richHtml("IOAds", [[{ text: "Open Mini App", web_app: { url: "https://example.com/mini" } }]]), /type="web_app" url="https:\/\/example.com\/mini"/);
 let edits = 0, newMessages = 0;
 await editRich({ chat: { id: 42 }, callbackQuery: { message: { message_id: 7 } }, api: { raw: {
   editMessageText: async () => { edits += 1; }, sendRichMessage: async () => { newMessages += 1; },
@@ -365,6 +383,25 @@ assert.notEqual(storedToken, controlToken);
 assert.match(storedToken, /^[^.]+\.[^.]+\.[^.]+$/);
 const starterOverride = await fetch(`http://127.0.0.1:${apiPort}/api/tenants/tenant-a/groups/${accountId}/-100123/override`, { method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ messageOverride: "blocked copy" }) });
 assert.equal(starterOverride.status, 400);
+const previousToken = config.botToken;
+config.botToken = "123456:standalone-fixture";
+const standaloneId = "ads:993";
+const fixtureTime = now();
+db.prepare("INSERT INTO tenants (tenantId,productId,ownerId,state,tierCode,runtime,version,trial,limits,config,updatedAt,appliedAt) VALUES (?,'ads-standalone',993,'active','free','service',1,0,?,'{}',?,?)")
+  .run(standaloneId, JSON.stringify(tierLimits("free")), fixtureTime, fixtureTime);
+db.prepare("INSERT INTO localUsers (telegramId,tenantId,forceJoined,createdAt,updatedAt) VALUES (993,?,1,?,?)").run(standaloneId, fixtureTime, fixtureTime);
+const signedWorkspace = (userId: number) => ({ "X-Telegram-Init-Data": initData(config.botToken, userId) });
+const workspaceUrl = `http://127.0.0.1:${apiPort}/api/workspace`;
+const overviewUrl = `http://127.0.0.1:${apiPort}/api/tenants/${encodeURIComponent(standaloneId)}/overview`;
+assert.deepEqual(await (await fetch(workspaceUrl, { headers: signedWorkspace(993) })).json(), { data: { tenantId: standaloneId } });
+assert.equal((await fetch(overviewUrl, { headers: signedWorkspace(993) })).status, 200);
+assert.equal((await fetch(overviewUrl, { headers: signedWorkspace(42) })).status, 401);
+assert.equal((await fetch(overviewUrl, { headers: { "X-Telegram-Init-Data": initData(controlToken, 993) } })).status, 401);
+db.prepare("UPDATE localUsers SET forceJoined=0 WHERE telegramId=993").run();
+assert.equal((await fetch(overviewUrl, { headers: signedWorkspace(993) })).status, 403);
+db.prepare("UPDATE localUsers SET forceJoined=1,blocked=1 WHERE telegramId=993").run();
+assert.equal((await fetch(workspaceUrl, { headers: signedWorkspace(993) })).status, 403);
+config.botToken = previousToken;
 apiServer.close();
 server.close();
 assert.equal(applyDesired(db, { ...desired, version: 4, state: "purged" }), "apply");

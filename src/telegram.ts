@@ -66,6 +66,24 @@ function tdEntities(entities: Array<Record<string, unknown>>): Td.textEntity[] {
   return result;
 }
 
+export function withStandardEmoji(text: Td.formattedText): Td.formattedText {
+  return { ...text, entities: text.entities.filter((entity) => entity.type._ !== "textEntityTypeCustomEmoji") };
+}
+
+export function standardEmojiCopy(content: Td.MessageContent, sourceId: number, messageId: number): Td.InputMessageContent$Input | undefined {
+  if (content._ === "messageText") {
+    return { _: "inputMessageText", text: withStandardEmoji(content.text), link_preview_options: content.link_preview_options };
+  }
+  if ("caption" in content) {
+    return { _: "inputMessageForwarded", from_chat_id: sourceId, message_id: messageId, copy_options: {
+      _: "messageCopyOptions", send_copy: true, replace_caption: true,
+      new_caption: withStandardEmoji(content.caption),
+      new_show_caption_above_media: "show_caption_above_media" in content && content.show_caption_above_media,
+    } };
+  }
+}
+
+
 export function createTelegramAdapter(accountId: string): TelegramAdapter {
   if (!config.telegramApiId || !config.telegramApiHash) throw new Error("TELEGRAM_API_ID and TELEGRAM_API_HASH are required");
   if (!config.sessionEncryptionKey) throw new Error("SESSION_ENCRYPTION_KEY is required before login");
@@ -151,6 +169,7 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
   client = td;
   td.on("error", (error) => { authError = error; authReadyReject(error); });
   td.on("update", (update) => {
+    if (update._ === "updateUser" && update.user.id === userId) userPremium = update.user.is_premium;
     if (update._ === "updateMessageSendSucceeded") finishSend(update.old_message_id, null);
     if (update._ === "updateMessageSendFailed") finishSend(update.old_message_id, sendError(update.error.code, update.error.message));
     if (update._ === "updateAuthorizationState") {
@@ -293,20 +312,28 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
     async sendMessage(target, message, entities) {
       const current = await ready();
       const formatted = { _: "formattedText" as const, text: message, entities: entities?.length ? tdEntities(entities) : [] };
-      if (!userPremium && formatted.entities.some((entity) => entity.type._ === "textEntityTypeCustomEmoji"))
-        throw new Error("Connected Telegram account needs Premium to send custom emoji. Choose a Premium account or remove the custom emoji.");
-      const sent = await current.invoke({ _: "sendMessage", chat_id: chatId(target), input_message_content: { _: "inputMessageText", text: formatted, clear_draft: false } });
+      const sent = await current.invoke({ _: "sendMessage", chat_id: chatId(target), input_message_content: { _: "inputMessageText", text: userPremium ? formatted : withStandardEmoji(formatted), clear_draft: false } });
       await confirmed(sent);
     },
     async copyMessage(target, sourceChat, messageId, requiresPremium) {
       const current = await ready();
-      if (requiresPremium && !userPremium)
-        throw new Error("Connected Telegram account needs Premium to send custom emoji. Choose a Premium account or remove the custom emoji.");
       const sourceId = sourceChat.startsWith("@")
         ? (await current.invoke({ _: "searchPublicChat", username: sourceChat.slice(1) })).id
         : chatId(sourceChat);
       const tdMessageId = messageId * 1_048_576;
       if (!Number.isSafeInteger(tdMessageId)) throw new Error("invalid archive message id");
+      if (requiresPremium && !userPremium) {
+        const source = await current.invoke({ _: "getMessage", chat_id: sourceId, message_id: tdMessageId }).catch((error: unknown) => {
+          if (/\b(?:chat|message) (?:is )?not found\b/i.test(String(error)))
+            throw new Error("Chat to forward messages from not found", { cause: error });
+          throw error;
+        });
+        const content = standardEmojiCopy(source.content, sourceId, tdMessageId);
+        if (!content) throw new Error("Connected Telegram account needs Premium to send custom emoji in this post. Choose a Premium account or replace the post.");
+        const sent = await current.invoke({ _: "sendMessage", chat_id: chatId(target), input_message_content: content });
+        await confirmed(sent);
+        return;
+      }
       const copied = await current.invoke({ _: "forwardMessages", chat_id: chatId(target), from_chat_id: sourceId, message_ids: [tdMessageId], send_copy: true, remove_caption: false });
       if (!copied.messages[0]) throw new Error("Telegram could not copy this message");
       await confirmed(copied.messages[0]);

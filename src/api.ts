@@ -1,10 +1,12 @@
 import express, { Router, type Response } from "express";
 import type Database from "better-sqlite3";
-import { ownerAuth, type OwnerRequest } from "./auth.js";
-import { accountStatus, accounts, loginComplete, loginStart, logout, deleteAccount } from "./services/account.js";
+import { ownerAuth, standaloneAccessIssue, standaloneWorkspace, type OwnerRequest } from "./auth.js";
+import { accountStatus, accounts, cancelLogin, loginComplete, loginStart, logout, deleteAccount, restoreAccount, canRestoreAccount } from "./services/account.js";
 import { syncGroups, setGroup, setGroupOverride } from "./services/groups.js";
-import { addTarget, createCampaign, deleteCampaign, deleteTarget, detail, listCampaigns, setCampaignStatus, updateCampaign, updateTarget } from "./services/campaigns.js";
-import { tierRank } from "./services/plans.js";
+import { addTarget, campaignAudience, clearTargets, createCampaign, deleteCampaign, deleteTarget, detail, legacyPremiumSelectionIssue, listCampaigns, retryCampaignSenders, saveCampaignPost, selectAllTargets, setCampaignStatus, updateCampaign, updateTarget } from "./services/campaigns.js";
+import { config } from "./config.js";
+import { tenantLimits } from "./services/limits.js";
+import { standalonePostingIssue, tierRank } from "./services/plans.js";
 
 const failure = (res: Response, error: unknown): void => { res.status(400).json({ error: String(error instanceof Error ? error.message : error) }); };
 const text = (value: string | string[]): string => Array.isArray(value) ? value[0] : value;
@@ -14,7 +16,61 @@ const id = (value: string | string[]): number => { const parsed = Number(text(va
 export function createApiRouter(db: Database.Database): Router {
   const router = Router();
   router.use(express.json({ limit: "32kb" }));
+  router.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+  router.get("/workspace", (req, res) => {
+    const workspace = standaloneWorkspace(db, req.header("x-telegram-init-data") ?? "");
+    if (!workspace) return res.status(401).json({ error: "Open the Mini App from your IOAds bot chat after sending /start." });
+    const issue = standaloneAccessIssue(workspace);
+    if (issue) return res.status(403).json({ error: issue });
+    res.json({ data: { tenantId: workspace.tenantId } });
+  });
   router.use("/tenants/:tenantId", ownerAuth(db));
+
+  router.get("/tenants/:tenantId/overview", (req, res) => {
+    const tid = req.params.tenantId;
+    const tenant = db.prepare("SELECT tierCode,state,runtime FROM tenants WHERE tenantId=?").get(tid) as { tierCode: string; state: string; runtime: string };
+    const local = db.prepare("SELECT paidUntil FROM localUsers WHERE tenantId=?").get(tid) as { paidUntil: string | null } | undefined;
+    const sentToday = (db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE tenantId=? AND status='sent' AND sentAt>=date('now')").get(tid) as { n: number }).n;
+    const enabledGroups = (db.prepare("SELECT COUNT(*) AS n FROM groups WHERE tenantId=? AND chatKind='group' AND enabled=1").get(tid) as { n: number }).n;
+    res.json({ data: { ...tenant, limits: tenantLimits(db, tid), botUsername: local ? config.botUsername || null : null,
+      standalone: Boolean(local), paidUntil: local?.paidUntil ?? null, archiveConfigured: Boolean(config.archiveChat), sentToday, enabledGroups } });
+  });
+  router.get("/tenants/:tenantId/audience", (req, res) => res.json({ data: campaignAudience(db, req.params.tenantId) }));
+  router.get("/tenants/:tenantId/campaigns/:id/review", (req, res) => {
+    try {
+      const tid = req.params.tenantId, campaignId = id(req.params.id);
+      const post = db.prepare("SELECT * FROM campaigns WHERE tenantId=? AND id=?").get(tid, campaignId) as Parameters<typeof standalonePostingIssue>[1] | undefined;
+      if (!post) return res.status(404).json({ error: "Campaign not found." });
+      const tenant = db.prepare("SELECT tierCode,productId FROM tenants WHERE tenantId=?").get(tid) as { tierCode: string; productId: string };
+      const postingIssue = tenant.productId === "ads-standalone" || tenant.tierCode === "free" ? standalonePostingIssue(tenant.tierCode, post, config.botUsername) : null;
+      const previousPremiumError = legacyPremiumSelectionIssue(db, tid, campaignId);
+      res.json({ data: { postingIssue, previousPremiumError } });
+    } catch (error) { failure(res, error); }
+  });
+  router.post("/tenants/:tenantId/campaigns/:id/retry-senders", (req, res) => {
+    try { retryCampaignSenders(db, req.params.tenantId, id(req.params.id)); res.status(204).end(); } catch (error) { failure(res, error); }
+  });
+  router.post("/tenants/:tenantId/campaigns/:id/select-groups", async (req, res) => {
+    try {
+      const ids: unknown = req.body.chatIds;
+      if (ids !== undefined && (!Array.isArray(ids) || ids.some((value) => typeof value !== "string" || !value.length || value.length > 100))) throw new Error("Choose valid groups.");
+      res.json({ data: await selectAllTargets(db, req.params.tenantId, id(req.params.id), bodyText(req.body.accountId, "accountId"), ids as string[] | undefined) });
+    } catch (error) { failure(res, error); }
+  });
+  router.post("/tenants/:tenantId/campaigns/:id/clear-groups", (req, res) => {
+    try { res.json({ data: clearTargets(db, req.params.tenantId, id(req.params.id), bodyText(req.body.accountId, "accountId")) }); } catch (error) { failure(res, error); }
+  });
+  router.put("/tenants/:tenantId/campaigns/:id/text", (req, res) => {
+    try {
+      const tid = req.params.tenantId, campaignId = id(req.params.id);
+      const post = db.prepare("SELECT name,senderAccountId,inlineMode FROM campaigns WHERE tenantId=? AND id=?").get(tid, campaignId) as
+        { name: string; senderAccountId: string; inlineMode: number } | undefined;
+      if (!post) return res.status(404).json({ error: "Campaign not found." });
+      saveCampaignPost(db, tid, { name: req.body.name === undefined ? post.name : bodyText(req.body.name, "Campaign name"), message: bodyText(req.body.message, "Post"), messageEntities: "[]",
+        sourceChatId: null, sourceMessageId: null, richMessage: null, richContent: null, inlineOptions: "{}", contentKind: "text", inlineMode: post.inlineMode }, post.senderAccountId, campaignId);
+      res.status(204).end();
+    } catch (error) { failure(res, error); }
+  });
 
   router.get("/tenants/:tenantId/accounts", (req, res) => res.json({ data: accounts(db, req.params.tenantId) }));
   router.get("/tenants/:tenantId/account", (req, res) => res.json({ data: accountStatus(db, req.params.tenantId, typeof req.query.accountId === "string" ? req.query.accountId : undefined) }));
@@ -23,6 +79,16 @@ export function createApiRouter(db: Database.Database): Router {
   router.post("/tenants/:tenantId/accounts/:accountId/password", async (req: OwnerRequest, res) => { try { await loginComplete(db, req.tenantId!, bodyText(req.params.accountId, "accountId"), bodyText(req.body.phone, "phone"), bodyText(req.body.code, "code"), bodyText(req.body.password, "password")); res.status(204).end(); } catch (error) { failure(res, error); } });
   router.post("/tenants/:tenantId/accounts/:accountId/logout", async (req: OwnerRequest, res) => { try { await logout(db, req.tenantId!, bodyText(req.params.accountId, "accountId")); res.status(204).end(); } catch (error) { failure(res, error); } });
   router.delete("/tenants/:tenantId/accounts/:accountId", async (req: OwnerRequest, res) => { try { await deleteAccount(db, req.tenantId!, bodyText(req.params.accountId, "accountId")); res.status(204).end(); } catch (error) { failure(res, error); } });
+
+  router.post("/tenants/:tenantId/accounts/:accountId/cancel-login", async (req, res) => {
+    try { await cancelLogin(db, req.params.tenantId, req.params.accountId); res.status(204).end(); } catch (error) { failure(res, error); }
+  });
+  router.post("/tenants/:tenantId/accounts/:accountId/restore", async (req, res) => {
+    try { res.json({ data: await restoreAccount(db, req.params.tenantId, req.params.accountId) }); } catch (error) { failure(res, error); }
+  });
+  router.get("/tenants/:tenantId/accounts/:accountId/restore", (req, res) => {
+    res.json({ data: canRestoreAccount(db, req.params.tenantId, req.params.accountId) });
+  });
 
   router.get("/tenants/:tenantId/groups", (req, res) => res.json({ data: db.prepare("SELECT tenantId, accountId, chatId, title, username, enabled, messageOverride, lastSentAt FROM groups WHERE tenantId = ? AND chatKind='group' AND (? IS NULL OR accountId = ?) ORDER BY title").all(req.params.tenantId, typeof req.query.accountId === "string" ? req.query.accountId : null, typeof req.query.accountId === "string" ? req.query.accountId : null) }));
   router.post("/tenants/:tenantId/groups/sync", async (req, res) => { try { res.json({ data: await syncGroups(db, req.params.tenantId, bodyText(req.body.accountId, "accountId")) }); } catch (error) { failure(res, error); } });
@@ -41,5 +107,19 @@ export function createApiRouter(db: Database.Database): Router {
   router.patch("/tenants/:tenantId/campaigns/:id/targets/:chatId", (req, res) => { try { updateTarget(db, req.params.tenantId, id(req.params.id), text(req.params.chatId), req.body.enabled, req.body.accountId === undefined ? undefined : bodyText(req.body.accountId, "accountId")); res.status(204).end(); } catch (error) { failure(res, error); } });
   router.delete("/tenants/:tenantId/campaigns/:id/targets/:chatId", (req, res) => { try { deleteTarget(db, req.params.tenantId, id(req.params.id), text(req.params.chatId), typeof req.query.accountId === "string" ? req.query.accountId : undefined); res.status(204).end(); } catch (error) { failure(res, error); } });
   router.get("/tenants/:tenantId/deliveries", (req, res) => res.json({ data: db.prepare("SELECT * FROM deliveries WHERE tenantId = ? ORDER BY id DESC LIMIT 200").all(req.params.tenantId) }));
+  router.get("/tenants/:tenantId/activity", (req, res) => {
+    try {
+      const campaignId = typeof req.query.campaign === "string" ? id(req.query.campaign) : null;
+      const status = req.query.status === "sent" ? "sent" : req.query.status === "issues" ? "issues" : null;
+      const page = typeof req.query.before === "string" ? id(req.query.before) : null;
+      const data = db.prepare(`SELECT d.id,d.campaignId,c.name AS campaign,g.title AS destination,d.accountId,
+        d.status,d.error,d.createdAt,d.sentAt,d.nextAttemptAt FROM deliveries d JOIN campaigns c ON c.id=d.campaignId
+        LEFT JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId
+        WHERE d.tenantId=? AND (? IS NULL OR d.campaignId=?) AND (? IS NULL OR d.id<?)
+        AND (? IS NULL OR (?='sent' AND d.status='sent') OR (?='issues' AND d.status IN ('failed','retry','skipped')))
+        ORDER BY d.id DESC LIMIT 41`).all(req.params.tenantId, campaignId, campaignId, page, page, status, status, status) as Array<{ id: number }>;
+      res.json({ data: data.slice(0, 40), next: data.length > 40 ? data[39]?.id : null });
+    } catch (error) { failure(res, error); }
+  });
   return router;
 }

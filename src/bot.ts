@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { config } from "./config.js";
 import { now } from "./db.js";
 import { accounts, canRestoreAccount, cancelLogin, deleteAccount, loginComplete, loginStart, logout, refreshAccountProfile, restoreAccount } from "./services/account.js";
-import { addTarget, clearTargets, deleteCampaign, listCampaigns, saveCampaignPost, selectAllTargets, setCampaignStatus, updateTarget } from "./services/campaigns.js";
+import { addTarget, campaignAudience, clearTargets, deleteCampaign, legacyPremiumSelectionIssue, listCampaigns, retryCampaignSenders, saveCampaignPost, selectAllTargets, setCampaignStatus, updateTarget } from "./services/campaigns.js";
 import { syncGroups, setGroup } from "./services/groups.js";
 import { PLAN_PRICES, standaloneInlineMode, standalonePostingIssue, tierLimits } from "./services/plans.js";
 import { enforceTenantLimits } from "./services/limits.js";
@@ -137,12 +137,20 @@ export function startAdsBot(db: Database.Database): void {
     if (!row) throw new Error("Send /start to set up your ads account.");
     return row.tenantId;
   };
-  const home = (primary: "campaign" | "accounts" | "connect" = "campaign", admin = false) => menu([
-    [button(primary === "campaign" ? "Create campaign" : primary === "accounts" ? "Restore an account" : "Connect account", primary === "campaign" ? "newcampaign" : primary === "accounts" ? "accounts" : "connect", "primary", primary === "accounts" ? "refresh" : "plus")],
-    [button("Campaigns", "campaigns", undefined, "megaphone"), button("Accounts", "accounts", undefined, "people")],
-    [button("Groups", "groups", undefined, "people"), button("Activity", "activity", undefined, "chart")],
+  const miniApp = (() => {
+    if (!config.entryUrl) return null;
+    try {
+      const url = new URL("/mini", config.entryUrl);
+      return url.protocol === "https:" ? url.toString() : null;
+    } catch { return null; }
+  })();
+  const home = (primary: Button | null, privateChat: boolean, admin = false) => menu([
+    ...(primary ? [[primary]] : []),
+    ...(privateChat && miniApp ? [[{ text: "Open Mini App", web_app: { url: miniApp }, style: primary ? undefined : "primary", icon: "chart" } satisfies Button]] : []),
+    [button("Campaigns", "campaigns", undefined, "megaphone"), button("Activity", "activity", undefined, "chart")],
+    [button("Accounts", "accounts", undefined, "people"), button("Groups", "groups", undefined, "people")],
     [button("Plan", "plan", undefined, "card"), button("Help", "help", "link", "support")],
-    ...(admin ? [[button("Admin", "a:home", "primary", "chart")]] : []),
+    ...(admin ? [[button("Admin", "a:home", undefined, "chart")]] : []),
   ]);
   const showHome = async (ctx: Context) => {
     const userId = ctx.from?.id;
@@ -153,12 +161,17 @@ export function startAdsBot(db: Database.Database): void {
     const limits = tierLimits(user.tierCode);
     const accountList = accounts(db, tid);
     const connected = accountList.filter((a) => a.status === "active").length;
-    const primary = connected ? "campaign" : accountList.some((account) => account.phone) ? "accounts" : "connect";
-    const running = Number((db.prepare("SELECT COUNT(*) AS n FROM campaigns WHERE tenantId = ? AND status = 'scheduled'").get(tid) as { n: number }).n);
-    const campaignCount = Number((db.prepare("SELECT COUNT(*) AS n FROM campaigns WHERE tenantId = ? AND status != 'cancelled'").get(tid) as { n: number }).n);
-    const caption = `<h2>IOAds</h2><p>Schedule posts to groups your connected accounts already belong to.</p><hr/><table compact><tr><td>Accounts</td><td>${connected} / ${limits.accounts}</td></tr><tr><td>Campaigns</td><td>${campaignCount} / ${limits.campaigns}</td></tr><tr><td>Scheduled</td><td>${running}</td></tr><tr><td>Sent today</td><td>${sentToday.toLocaleString()} / ${limits.dailyMessages.toLocaleString()}</td></tr></table><p>${primary === "campaign" ? "Ready to create a campaign. Forward the post you want to send." : primary === "accounts" ? "Your saved account needs attention. Open Accounts to restore or reconnect it." : "First, connect an account. Then choose its groups and forward a post."}</p>`;
-    if (ctx.callbackQuery) await editRich(ctx, caption, { parse_mode: "HTML", reply_markup: home(primary, userId === config.adminTelegramId) });
-    else await replyRich(ctx, caption, { parse_mode: "HTML", reply_markup: home(primary, userId === config.adminTelegramId) });
+    const campaigns = db.prepare("SELECT id,status FROM campaigns WHERE tenantId=? AND status!='cancelled' ORDER BY id DESC").all(tid) as Array<{id: number; status: string}>;
+    const running = campaigns.filter((campaign) => campaign.status === "scheduled").length;
+    const draft = campaigns.find((campaign) => campaign.status === "draft");
+    const primary = !connected
+      ? accountList.some((item) => item.phone) ? button("Reconnect account", "accounts", "primary", "refresh") : button("Connect account", "connect", "primary", "plus")
+      : draft ? button("Continue draft", `campaign:${draft.id}`, "primary", "megaphone")
+      : campaigns.length < limits.campaigns ? button("Create campaign", "newcampaign", "primary", "plus") : null;
+    const caption = `<h2>IOAds</h2><table compact><tr><td>Sent today</td><td>${sentToday.toLocaleString()} / ${limits.dailyMessages.toLocaleString()}</td></tr><tr><td>Scheduled campaigns</td><td>${running}</td></tr><tr><td>Connected accounts</td><td>${connected} / ${limits.accounts}</td></tr></table>`;
+    const options = { parse_mode: "HTML" as const, reply_markup: home(primary, ctx.chat?.type === "private", userId === config.adminTelegramId && ctx.chat?.type === "private") };
+    if (ctx.callbackQuery) await editRich(ctx, caption, options);
+    else await replyRich(ctx, caption, options);
   };
   bot.use(async (ctx, next) => {
     if (ctx.chatMember || ctx.inlineQuery) { await next(); return; }
@@ -198,6 +211,7 @@ export function startAdsBot(db: Database.Database): void {
     db.prepare("UPDATE localUsers SET forceJoined=?,updatedAt=? WHERE telegramId=?").run(allowed ? 1 : 0, now(), userId);
   });
   bot.command("start", async (ctx) => {
+    if (ctx.chat.type !== "private") return;
     const userId = ctx.from!.id;
     flows.delete(userId);
     const tid = `ads:${userId}`;
@@ -209,6 +223,7 @@ export function startAdsBot(db: Database.Database): void {
     try {
       const member = await ctx.api.getChatMember(config.forceJoinChat, userId);
        if (member.status === "left" || member.status === "kicked" || (member.status === "restricted" && !member.is_member)) {
+          db.prepare("UPDATE localUsers SET forceJoined=0,updatedAt=? WHERE telegramId=?").run(now(), userId);
           await replyRich(ctx, "Join @iobuysell to activate campaigns.", { reply_markup: menu([[{ text: "Join", url: "https://t.me/iobuysell" }], [button("Check", "home")]]) });
         return;
       }
@@ -217,6 +232,10 @@ export function startAdsBot(db: Database.Database): void {
       await replyRich(ctx, "I can’t check @iobuysell right now. Try again shortly.");
       return;
     }
+    if (miniApp && ctx.match === "plan") return showPlan(ctx);
+    if (miniApp && ctx.match === "campaign") return beginCampaign(ctx);
+    const editId = miniApp ? /^edit_(\d+)$/.exec(ctx.match)?.[1] : undefined;
+    if (editId) return beginEditPost(ctx, Number(editId));
     await showHome(ctx);
   });
   bot.command("menu", showHome);
@@ -226,8 +245,8 @@ export function startAdsBot(db: Database.Database): void {
   bot.callbackQuery("schedule", async (ctx) => { await ctx.answerCallbackQuery(); await editRich(ctx, "<b>Schedule</b>\nReview campaign status, delivery interval, target groups, and posting method. Open any campaign to pause it or change its timing.", { parse_mode: "HTML", reply_markup: menu([[button("Campaigns", "campaigns")], [button("New campaign", "newcampaign")], [back("home", "Back to home")]]) }); });
   bot.callbackQuery("activity", async (ctx) => {
     await ctx.answerCallbackQuery();
-    const rows = db.prepare("SELECT c.name, d.chatId, d.status, d.error, d.nextAttemptAt FROM deliveries d JOIN campaigns c ON c.id = d.campaignId WHERE d.tenantId = ? ORDER BY d.id DESC LIMIT 8").all(tenantId(ctx.from.id)) as Array<{ name: string; chatId: string; status: string; error: string | null; nextAttemptAt: string | null }>;
-    const body = rows.length ? rows.map((row) => `• <b>${escapeHtml(row.name)}</b> · ${row.status} · ${escapeHtml(row.chatId)}${row.error ? `\n  ${escapeHtml(row.error.slice(0, 120))}` : ""}${row.status === "retry" && row.nextAttemptAt ? `\n  retry ${escapeHtml(row.nextAttemptAt)}` : ""}`).join("\n") : "No deliveries yet. Scheduled sends will appear here.";
+    const rows = db.prepare("SELECT c.name, g.title AS destination, d.status, d.error, d.nextAttemptAt FROM deliveries d JOIN campaigns c ON c.id=d.campaignId LEFT JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId WHERE d.tenantId=? ORDER BY d.id DESC LIMIT 8").all(tenantId(ctx.from.id)) as Array<{ name: string; destination: string | null; status: string; error: string | null; nextAttemptAt: string | null }>;
+    const body = rows.length ? rows.map((row) => `• <b>${escapeHtml(row.name)}</b> · ${row.status} · ${escapeHtml(row.destination || "Unavailable group")}${row.error ? `\n  ${escapeHtml(row.error.slice(0, 120))}` : ""}${row.status === "retry" && row.nextAttemptAt ? `\n  retry ${escapeHtml(row.nextAttemptAt)}` : ""}`).join("\n") : "No deliveries yet. Scheduled sends will appear here.";
     await editRich(ctx, `🗃 <b>Activity</b>\nRecent campaign deliveries\n\n${body}`, { parse_mode: "HTML", reply_markup: menu([[button("Campaigns", "campaigns")], [back("home", "Back to home")]]) });
   });
   bot.callbackQuery("settings", async (ctx) => { await ctx.answerCallbackQuery(); await editRich(ctx, "<b>Settings</b>\nManage linked Telegram accounts, group access, plan limits, and campaign delivery preferences.", { parse_mode: "HTML", reply_markup: menu([[button("Accounts", "accounts"), button("Groups", "groups")], [button("Plan", "plan")], [back("home", "Back to home")]]) }); });
@@ -363,19 +382,20 @@ export function startAdsBot(db: Database.Database): void {
     };
     await ctx.answerInlineQuery(results, options);
   });
-  bot.callbackQuery("newcampaign", async (ctx) => {
-    const tid = tenantId(ctx.from.id);
+  const beginCampaign = async (ctx: Context) => {
+    const tid = tenantId(ctx.from!.id);
     const list = accounts(db, tid).filter((a) => a.status === "active");
-    await ctx.answerCallbackQuery();
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery();
     if (!list.length) return editRich(ctx, "Connect an account before creating a campaign.", { reply_markup: menu([[button("Connect account", "connect", "primary", "plus")], [back("campaigns", "Back to campaigns")]]) });
     const existing = db.prepare("SELECT id,status FROM campaigns WHERE tenantId=? AND status!='cancelled' ORDER BY id DESC").all(tid) as Array<{ id: number; status: string }>;
-    const tier = (db.prepare("SELECT tierCode FROM localUsers WHERE telegramId=?").get(ctx.from.id) as { tierCode: string }).tierCode;
+    const tier = (db.prepare("SELECT tierCode FROM localUsers WHERE telegramId=?").get(ctx.from!.id) as { tierCode: string }).tierCode;
     if (existing.length >= tierLimits(tier).campaigns) {
       const draft = existing.find((item) => item.status === "draft");
       return editRich(ctx, draft ? "You already have a draft. Continue choosing its accounts and groups." : "Your plan’s campaign limit is full. Open a campaign to manage it.", { reply_markup: menu([[button(draft ? "Continue draft" : "Campaigns", draft ? `campaignaccounts:${draft.id}` : "campaigns", "primary")], [back("campaigns", "Back to campaigns")]]) });
     }
     await showFlowPrompt(ctx, { action: "campaign", accountId: list[0]!.accountId }, `<h2>Step 1 · Send your post</h2><p>Send or forward the exact ad you want to publish. Text, formatting, and supported media will be kept.</p><p>Next: choose accounts and groups, set the timer, then start.</p>`, { parse_mode: "HTML", reply_markup: menu([[back("newcampaign:back", "Back to campaigns")]]) });
-  });
+  };
+  bot.callbackQuery("newcampaign", beginCampaign);
   bot.callbackQuery(/^campaignfrom:([^:]+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     const account = accounts(db, tenantId(ctx.from.id)).find((item) => item.accountId === ctx.match[1] && item.status === "active");
@@ -383,13 +403,13 @@ export function startAdsBot(db: Database.Database): void {
     await showFlowPrompt(ctx, { action: "campaign", accountId: account.accountId }, `<h2>Step 1 · Send your post</h2><p>Send or forward the exact ad you want to publish.</p>`, { parse_mode: "HTML", reply_markup: menu([[back("newcampaign:back", "Back to campaigns")]]) });
   });
   bot.callbackQuery("newcampaign:back", async (ctx) => { flows.delete(ctx.from.id); await ctx.answerCallbackQuery(); await showCampaigns(ctx); });
-  bot.callbackQuery(/^editcontent:(\d+)$/, async (ctx) => {
-    const id = Number(ctx.match[1]);
-    const campaign = db.prepare("SELECT senderAccountId FROM campaigns WHERE tenantId=? AND id=?").get(tenantId(ctx.from.id), id) as { senderAccountId: string } | undefined;
-    await ctx.answerCallbackQuery();
+  const beginEditPost = async (ctx: Context, id: number) => {
+    const campaign = db.prepare("SELECT senderAccountId FROM campaigns WHERE tenantId=? AND id=?").get(tenantId(ctx.from!.id), id) as { senderAccountId: string } | undefined;
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery();
     if (!campaign) return editRich(ctx, "Campaign not found.", { reply_markup: menu([[back("campaigns", "Back to campaigns")]]) });
     await showFlowPrompt(ctx, { action: "campaign", accountId: campaign.senderAccountId, campaignId: id }, `<h2>Edit campaign post</h2><p>Send or forward the replacement post. Its content will replace the saved post; accounts, groups, and timer will stay selected.</p>`, { parse_mode: "HTML", reply_markup: menu([[back(`editcontent:cancel:${id}`, "Cancel edit")]]) });
-  });
+  };
+  bot.callbackQuery(/^editcontent:(\d+)$/, (ctx) => beginEditPost(ctx, Number(ctx.match[1])));
   bot.callbackQuery(/^editcontent:cancel:(\d+)$/, async (ctx) => { flows.delete(ctx.from.id); await ctx.answerCallbackQuery(); await showCampaign(ctx, Number(ctx.match[1])); });
   const showCampaign = async (ctx: Context, id: number, flow?: Flow) => {
     const campaign = db.prepare("SELECT name, status, intervalSeconds FROM campaigns WHERE tenantId = ? AND id = ?").get(tenantId(ctx.from!.id), id) as { name: string; status: string; intervalSeconds: number } | undefined;
@@ -400,23 +420,42 @@ export function startAdsBot(db: Database.Database): void {
     const mode = standaloneInlineMode(tier);
     const post = db.prepare("SELECT message,contentKind,richContent,richMessage,sourceChatId,sourceMessageId,inlineOptions FROM campaigns WHERE tenantId=? AND id=?").get(tid, id) as { message: string; contentKind: string; richContent: string | null; richMessage: string | null; sourceChatId: string | null; sourceMessageId: number | null; inlineOptions: string | null };
     const postingIssue = standalonePostingIssue(tier, post, config.botUsername);
-    const targets = (db.prepare(`SELECT COUNT(*) AS count FROM campaignTargets ct JOIN groups g ON g.tenantId=ct.tenantId AND g.accountId=ct.accountId AND g.chatId=ct.chatId JOIN accounts a ON a.tenantId=ct.tenantId AND a.accountId=ct.accountId JOIN tenants t ON t.tenantId=ct.tenantId WHERE ct.tenantId=? AND ct.campaignId=? AND ct.enabled=1 AND g.enabled=1 AND g.chatKind='group' AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId IS NOT NULL AND a.telegramUserId!=t.ownerId`).get(tid, id) as { count: number }).count;
+    const audience = campaignAudience(db, tid, id);
+    const targets = audience.reduce((count, sender) => count + sender.ready, 0);
+    const selected = audience.reduce((count, sender) => count + sender.selected, 0);
+    const premium = audience.filter((sender) => sender.premiumRequired);
+    const previousPremiumError = legacyPremiumSelectionIssue(db, tid, id);
+    const campaignNote = postingIssue || (premium.length
+      ? "Some senders need Telegram Premium for this post. Your selections are saved. Replace the post or retry after enabling Premium."
+      : previousPremiumError
+        ? "A previous custom emoji failure switched off some destinations. Open Choose groups to select them again."
+        : !selected ? "Choose which groups should receive this post."
+        : selected > targets ? "Some destinations are unavailable. Check the sender accounts and group access."
+        : campaign.status === "scheduled" ? "" : "Starting queues the first round of deliveries.");
     const rows: Button[][] = [
-      [button("Edit post", `editcontent:${id}`), button(`Accounts & groups · ${targets}`, `campaignaccounts:${id}`)],
+      [button("Edit post", `editcontent:${id}`), button(`Choose groups · ${selected}`, `campaignaccounts:${id}`)],
       [button(`Timer · ${campaign.intervalSeconds / 60} min`, `campaigntiming:${id}`)],
     ];
-    rows.push([button(action === "pause" ? "Pause campaign" : campaign.status === "paused" ? "Resume campaign" : "Start campaign", `setcampaign:${id}:${action}`, action === "pause" ? "danger" : "success")]);
+    if (premium.length) rows.push([button("Retry blocked senders", `retrysenders:${id}`, "link", "refresh")]);
+    if (action === "pause" || (targets && !postingIssue)) rows.push([button(action === "pause" ? "Pause campaign" : campaign.status === "paused" ? "Resume campaign" : "Start campaign", `setcampaign:${id}:${action}`, action === "pause" ? "danger" : "success")]);
     if (campaign.status !== "cancelled") rows.push([button("Cancel campaign", `confirmcancel:${id}`, "link")]);
     else rows.push([button("Delete campaign", `confirmdeletecampaign:${id}`, "danger", "trash")]);
     rows.push([back("campaigns", "Back to campaigns")]);
     const keyboard = menu(rows);
-    const content = `<h2>${escapeHtml(campaign.name)}</h2><p><b>Status:</b> ${campaign.status}<br/><b>Groups:</b> ${targets} ready<br/><b>Frequency:</b> every ${campaign.intervalSeconds / 60} minutes<br/><b>Posting:</b> ${mode ? "inline (Free plan)" : "direct (paid plan)"}</p><p>${postingIssue ? escapeHtml(postingIssue) : !targets ? "Choose at least one group to start." : campaign.status === "scheduled" ? "This campaign is running. You can pause it or change its groups and frequency." : campaign.status === "cancelled" ? "Stopped. You can start it again." : campaign.status === "paused" ? "Ready to resume. The next delivery will be queued when you resume." : "Ready to start. The first delivery will be queued when you start it."}</p>`;
+    const status = campaign.status === "scheduled" && !targets ? "Scheduled · no ready groups" : campaign.status === "cancelled" ? "Stopped" : campaign.status;
+    const content = `<h2>${escapeHtml(campaign.name)}</h2><p><b>Status:</b> ${status}<br/><b>Groups:</b> ${targets} ready · ${selected} selected<br/><b>Frequency:</b> every ${campaign.intervalSeconds / 60} minutes<br/><b>Posting:</b> ${mode ? "Inline" : "Direct"}</p>${campaignNote ? `<p>${escapeHtml(campaignNote)}</p>` : ""}`;
     if (flow) await flowRich(ctx, flow, content, { parse_mode: "HTML", reply_markup: keyboard });
     else await editRich(ctx, content, { parse_mode: "HTML", reply_markup: keyboard });
   };
   bot.callbackQuery(/^campaign:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     await showCampaign(ctx, Number(ctx.match[1]));
+  });
+  bot.callbackQuery(/^retrysenders:(\d+)$/, async (ctx) => {
+    const id = Number(ctx.match[1]);
+    retryCampaignSenders(db, tenantId(ctx.from.id), id);
+    await ctx.answerCallbackQuery("Senders will try on the next scheduled round");
+    await showCampaign(ctx, id);
   });
   const showCampaignAccounts = async (ctx: Context, id: number, requestedPage = 0, flow?: Flow) => {
     const tid = tenantId(ctx.from!.id);
@@ -592,12 +631,13 @@ export function startAdsBot(db: Database.Database): void {
     const groups = db.prepare("SELECT rowid AS groupId,chatId,title,enabled FROM groups WHERE tenantId=? AND accountId=? AND chatKind='group' ORDER BY title LIMIT ? OFFSET ?").all(tid, accountId, pageSize, page * pageSize) as Array<{ groupId: number; chatId: string; title: string; enabled: number }>;
     const rows: Button[][] = groups.map((group) => [button(`${group.enabled ? "" : "☐ "}${group.title.slice(0, 45)}`, `g:${group.groupId}:${group.enabled ? 0 : 1}:${page}:${origin}`, group.enabled ? "success" : undefined, group.enabled ? "check" : undefined)]);
     if (summary.total > pageSize) rows.push([...(page ? [button("Previous", `groupsof:${accountId}:${page - 1}:${origin}`, undefined, "prev")] : []), ...(page < Math.ceil(summary.total / pageSize) - 1 ? [button("Next", `groupsof:${accountId}:${page + 1}:${origin}`, undefined, "next")] : [])]);
-    rows.push([button("Sync from Telegram", `groupsync:${accountId}:${page}:${origin}`, "link", "refresh")], [origin === "groups" ? back("groups", "Back to groups") : back(`account:${accountId}`, "Back to account")]);
+    rows.push([button("Sync from Telegram", `groupsync:${accountId}:${page}:${origin}`, "link", "refresh")], [origin === "groups" ? (accounts(db, tid).filter((item) => item.status === "active").length > 1 ? back("groups", "Choose another account") : back("home", "Back to home")) : back(`account:${accountId}`, "Back to account")]);
     await editRich(ctx, `<h2>Groups</h2><p><b>${escapeHtml(accountLabel(account))}</b><br/>${summary.enabled ?? 0} enabled of ${summary.total} verified groups.</p><p>${summary.total ? "Tap to allow or block delivery to a group. Campaigns choose their own targets from enabled groups." : "No verified groups yet. Tap Sync from Telegram to load groups. Channels are excluded."}</p><p>Showing ${summary.total ? page * pageSize + 1 : 0}–${Math.min(summary.total, (page + 1) * pageSize)} of ${summary.total}.</p>`, { parse_mode: "HTML", reply_markup: menu(rows) });
   };
   bot.callbackQuery("groups", async (ctx) => {
     const list = accounts(db, tenantId(ctx.from.id)).filter((a) => a.status === "active");
     await ctx.answerCallbackQuery();
+    if (list.length === 1) return showGroups(ctx, list[0]!.accountId, 0, "groups");
     if (!list.length) return editRich(ctx, "Connect an account to see its groups.", { reply_markup: menu([[button("Connect account", "connect", "primary", "plus")], [back("home", "Back to home")]]) });
     await editRich(ctx, `<h2>Choose an account</h2><p>Groups belong to the account that will send your campaign.</p>`, { parse_mode: "HTML", reply_markup: menu([...list.map((account) => [button(account.phone ?? "Telegram account", `groupsof:${account.accountId}:0:groups`)]), [back("home", "Back to home")]]) });
   });
@@ -629,14 +669,15 @@ export function startAdsBot(db: Database.Database): void {
   bot.callbackQuery(/^group:([^:]+):([^:]+):(0|1)$/, async (ctx) => {
     await toggleGroup(ctx, ctx.match[1]!, ctx.match[2]!, ctx.match[3] === "1", 0);
   });
-  bot.callbackQuery("plan", async (ctx) => {
-    flows.delete(ctx.from.id);
-    await ctx.answerCallbackQuery();
-    const row = db.prepare("SELECT tierCode FROM localUsers WHERE telegramId = ?").get(ctx.from.id) as { tierCode: string };
-    const expires = db.prepare("SELECT paidUntil FROM localUsers WHERE telegramId = ?").get(ctx.from.id) as { paidUntil: string | null };
+  const showPlan = async (ctx: Context) => {
+    flows.delete(ctx.from!.id);
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery();
+    const row = db.prepare("SELECT tierCode FROM localUsers WHERE telegramId = ?").get(ctx.from!.id) as { tierCode: string };
+    const expires = db.prepare("SELECT paidUntil FROM localUsers WHERE telegramId = ?").get(ctx.from!.id) as { paidUntil: string | null };
     const rows = [[button(`Choose Pro · $${PLAN_PRICES.pro}/mo`, "upgrade:pro", "primary", "card")], [button(`Choose Business · $${PLAN_PRICES.business}/mo`, "upgrade:business", undefined, "card")], [back("home", "Back to home")]];
     await editRich(ctx, `<h2>Your plan · ${escapeHtml(row.tierCode)}</h2><p>${expires.paidUntil ? `Active until ${new Date(expires.paidUntil).toLocaleDateString()}.` : "Choose a plan when you need more accounts, campaigns, or daily sends."}</p><table compact><tr><th>Plan</th><th>Accounts</th><th>Campaigns</th><th>Daily sends</th></tr>${([['Free', 'free'], ['Pro', 'pro'], ['Business', 'business']] as const).map(([label, tier]) => `<tr><td>${label}</td><td>${tierLimits(tier).accounts}</td><td>${tierLimits(tier).campaigns}</td><td>${tierLimits(tier).dailyMessages.toLocaleString()}</td></tr>`).join("")}</table><p>Payments are checked automatically after you send a transaction ID.</p>`, { parse_mode: "HTML", reply_markup: menu(rows) });
-  });
+  };
+  bot.callbackQuery("plan", showPlan);
   bot.callbackQuery(/^upgrade:(pro|business)$/, async (ctx) => {
     flows.delete(ctx.from.id);
     const tier = ctx.match[1]!;
@@ -752,7 +793,7 @@ export function startAdsBot(db: Database.Database): void {
           await loginComplete(db, tenantId(ctx.from.id), flow.accountId!, flow.phone!, code ?? "", passwordValue);
           if (flows.get(ctx.from.id) !== verifyingFlow) return;
           flows.delete(ctx.from.id);
-          await editRichAt(ctx, progress, "<b>Userbot connected</b>\nYou can now sync its groups and create a campaign.", { parse_mode: "HTML", reply_markup: home() });
+          await editRichAt(ctx, progress, "<b>Userbot connected</b>\nYou can now sync its groups and create a campaign.", { parse_mode: "HTML", reply_markup: menu([[button("Sync groups", `groupsync:${flow.accountId}:0:account`, "primary", "refresh")], [back("home", "Back to home")]]) });
         } catch (error) {
           if (flows.get(ctx.from.id) !== verifyingFlow) return;
           if (String(error).toUpperCase().includes("SESSION_PASSWORD_NEEDED") && flow.action === "code") {
@@ -793,9 +834,7 @@ export function startAdsBot(db: Database.Database): void {
           throw error;
         }
         flows.delete(ctx.from.id);
-        const list = accounts(db, tenantId(ctx.from.id));
-        const primary = list.some((item) => item.status === "active") ? "campaign" : list.some((item) => item.phone) ? "accounts" : "connect";
-        await flowRich(ctx, flow, `${payment.tierCode} is active until ${new Date(paidUntil).toLocaleDateString()}.`, { reply_markup: home(primary) });
+        await flowRich(ctx, flow, `${payment.tierCode} is active until ${new Date(paidUntil).toLocaleDateString()}.`, { reply_markup: home(null, ctx.chat.type === "private", ctx.from.id === config.adminTelegramId) });
       }
     } catch (error) {
       if (["phone", "sending_code"].includes(flows.get(ctx.from.id)?.action ?? "")) {
@@ -820,7 +859,7 @@ export function startAdsBot(db: Database.Database): void {
         throw new Error("This post contains buttons tied to another bot. Use URL or copy buttons instead.");
       const message = msg.text ?? msg.caption ?? (msg.rich_message ? "[Telegram rich message]" : "[Telegram media]");
       const tid = tenantId(ctx.from.id);
-      const old = flow.campaignId === undefined ? undefined : db.prepare("SELECT id FROM campaigns WHERE tenantId=? AND id=?").get(tid, flow.campaignId) as { id: number } | undefined;
+      const old = flow.campaignId === undefined ? undefined : db.prepare("SELECT name FROM campaigns WHERE tenantId=? AND id=?").get(tid, flow.campaignId) as { name: string } | undefined;
       if (flow.campaignId !== undefined && !old) throw new Error("Campaign not found.");
       const richContent = msg.rich_message ? reusableRichMessage(msg.rich_message) : null;
       const inlineMedia = cachedInlineMedia(msg);
@@ -837,7 +876,7 @@ export function startAdsBot(db: Database.Database): void {
       const entities = msg.entities ?? msg.caption_entities ?? [];
       const inlineOptions = { link_preview_options: msg.link_preview_options, reply_markup: msg.reply_markup, has_media_spoiler: msg.has_media_spoiler };
       savedCampaignId = saveCampaignPost(db, tid, {
-        name: message.slice(0, 50), message, messageEntities: JSON.stringify(entities),
+        name: old?.name ?? message.slice(0, 50), message, messageEntities: JSON.stringify(entities),
         sourceChatId: archived ? config.archiveChat : null, sourceMessageId: archived?.message_id ?? null,
         richMessage: inlineMedia ? JSON.stringify(inlineMedia) : null,
         richContent: richContent ? JSON.stringify(richContent) : null,

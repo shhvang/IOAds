@@ -36,6 +36,7 @@ export function richHtml(content: string, rows: ButtonRows = [], isHtml = false)
       const style = item.style ? ` style="${item.style}"` : "";
       const icon = item.icon ? `<tg-emoji emoji-id="${icons[item.icon][0]}">${icons[item.icon][1]}</tg-emoji> ` : "";
       if ("callback_data" in item) return `<tg-button type="callback_data" data="${escapeHtml(item.callback_data)}"${style}>${icon}${escapeHtml(item.text)}</tg-button>`;
+      if ("web_app" in item) return `<tg-button type="web_app" url="${escapeHtml(item.web_app.url)}"${style}>${icon}${escapeHtml(item.text)}</tg-button>`;
       if ("url" in item) return `<tg-button type="url" url="${escapeHtml(item.url)}"${style}>${icon}${escapeHtml(item.text)}</tg-button>`;
       throw new Error("Unsupported rich button");
     }).join("");

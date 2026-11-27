@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS campaigns (
   updatedAt TEXT NOT NULL, FOREIGN KEY (tenantId) REFERENCES tenants(tenantId) ON DELETE CASCADE,
   FOREIGN KEY (tenantId, senderAccountId) REFERENCES accounts(tenantId, accountId)
 );
+CREATE TABLE IF NOT EXISTS campaignSenderHolds (
+  tenantId TEXT NOT NULL, campaignId INTEGER NOT NULL, accountId TEXT NOT NULL,
+  PRIMARY KEY (campaignId, accountId),
+  FOREIGN KEY (campaignId) REFERENCES campaigns(id) ON DELETE CASCADE,
+  FOREIGN KEY (tenantId, accountId) REFERENCES accounts(tenantId, accountId) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS campaigns_due ON campaigns(status, nextRunAt);
 CREATE TABLE IF NOT EXISTS campaignTargets (
   campaignId INTEGER NOT NULL, tenantId TEXT NOT NULL, accountId TEXT NOT NULL, chatId TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -161,6 +167,7 @@ export function openDb(path: string): Database.Database {
     }
   })();
   const campaignColumns = db.prepare("PRAGMA table_info(campaigns)").all() as Array<{ name: string }>;
+  if (!campaignColumns.some((column) => column.name === "postRevision")) db.exec("ALTER TABLE campaigns ADD COLUMN postRevision INTEGER NOT NULL DEFAULT 0");
   if (!campaignColumns.some((column) => column.name === "messageEntities")) db.exec("ALTER TABLE campaigns ADD COLUMN messageEntities TEXT NOT NULL DEFAULT '[]'");
   if (!campaignColumns.some((column) => column.name === "promoNextAt")) db.exec("ALTER TABLE campaigns ADD COLUMN promoNextAt TEXT");
   if (!campaignColumns.some((column) => column.name === "inlineMode")) db.exec("ALTER TABLE campaigns ADD COLUMN inlineMode INTEGER NOT NULL DEFAULT 0");

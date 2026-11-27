@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0 - 2026-11-27
+
+### Added
+- Telegram owner Mini App with campaign drafts, named group selection, scheduling, account setup, plan usage, and delivery activity.
+
+### Changed
+- Give the bot home a context-aware next action and show selected and ready destinations separately during campaign review.
+- Put service diagnostics behind Service details on the admin home.
+
+### Fixed
+- Keep the original Unicode emoji when a sender lacks Telegram Premium. Preserve other formatting and media captions where supported.
+- Preserve campaign group selections if an archived post cannot use the emoji fallback.
+
 ## 0.7.0 - 2026-10-28
 
 ### Changed

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { openDb, now } from "./db.js";
 import { config } from "./config.js";
 import { FakeTelegramAdapter } from "./telegram.js";
-import { addTarget as addCampaignTarget, createCampaign, saveCampaignPost, setCampaignStatus } from "./services/campaigns.js";
+import { addTarget as addCampaignTarget, campaignAudience, createCampaign, saveCampaignPost, setCampaignStatus } from "./services/campaigns.js";
 import { runSchedulerOnce } from "./services/scheduler.js";
 import { tierLimits } from "./services/plans.js";
 import { enforceTenantLimits } from "./services/limits.js";
@@ -74,6 +74,25 @@ assert.equal(await runSchedulerOnce(db, (_tenant, accountId) => accountId === "s
 assert.equal(primaryAdapter.sent.length, 2);
 assert.equal(secondaryAdapter.sent.length, 1);
 assert.equal((db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE campaignId=? AND status='failed'").get(shared.id) as { n: number }).n, 3);
+
+// An unsupported archived post holds only its sender and keeps all selections.
+db.prepare("UPDATE campaigns SET contentKind='media',sourceChatId='-101',sourceMessageId=88,nextRunAt='2000-01-01T00:00:01.000Z' WHERE id=?").run(shared.id);
+primaryAdapter.copyMessage = async () => { throw new Error("Connected Telegram account needs Premium to send custom emoji in this post."); };
+const adapterForSender = (_tenant: string, accountId: string) => accountId === "sender" ? primaryAdapter : secondaryAdapter;
+assert.equal(await runSchedulerOnce(db, adapterForSender), 1);
+assert.deepEqual(campaignAudience(db, "large", shared.id), [
+  { campaignId: shared.id, accountId: "flaky", selected: 1, ready: 1, premiumRequired: 0 },
+  { campaignId: shared.id, accountId: "sender", selected: 2, ready: 0, premiumRequired: 1 },
+]);
+assert.equal(await runSchedulerOnce(db, adapterForSender), 0);
+assert.equal((db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE campaignId=? AND status='skipped'").get(shared.id) as { n: number }).n, 1);
+saveCampaignPost(db, "large", { name: "Replacement", message: "👋 fallback text", messageEntities: "[]",
+  sourceChatId: null, sourceMessageId: null, richMessage: null, richContent: null, inlineOptions: "{}", contentKind: "text", inlineMode: 0 }, "sender", shared.id);
+assert.equal(campaignAudience(db, "large", shared.id).reduce((sum, item) => sum + item.ready, 0), 3);
+db.prepare("UPDATE campaigns SET nextRunAt='2000-01-01T00:00:02.000Z' WHERE id=?").run(shared.id);
+assert.equal(await runSchedulerOnce(db, adapterForSender), 2);
+assert.equal(await runSchedulerOnce(db, adapterForSender), 1);
+assert.equal(primaryAdapter.sent.at(-1)?.message, "👋 fallback text");
 db.close();
 // Standalone posting follows the current plan even when a saved campaign has an older mode.
 const planDb = openDb(":memory:");

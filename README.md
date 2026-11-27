@@ -40,10 +40,10 @@ original inline result format because rich messages cannot represent all their
 settings. Direct copies cannot carry the rich-message button. Telegram restricts
 custom emoji in inline results to bots with an additional username purchased
 on Fragment. The bot does not add an emoji to its attribution and never removes
-custom emoji from the campaign itself. Paid direct posting of custom emoji
-requires a Premium connected account; Telegram rejects those sends otherwise.
-The bot reports failed deliveries if Telegram rejects them; it does not replace
-the post with altered text.
+custom emoji from the campaign itself. Direct sends from a non-Premium sender use the post’s standard emoji in text
+and supported media captions. The saved post and its other formatting are kept.
+If a post cannot use this fallback, IOAds stops that sender on the campaign,
+keeps its group selections, and shows the reason and recovery action.
 
 Set `ADS_ARCHIVE_CHAT` to a private chat accessible to the connected accounts
 when paid campaigns use media, rich posts, or original buttons and previews.
@@ -132,7 +132,8 @@ contract secrets endpoint. Ads encrypts that token with `SESSION_ENCRYPTION_KEY`
 before storing it and verifies the `X-Telegram-Init-Data` header on every
 `/api/tenants/:tenantId` request. The Telegram user in initData must match the
 tenant owner, and cancelled or blocked tenants are rejected. The service never
-returns or logs the bot token.
+returns or logs the bot token. Standalone users sign in with initData from the IOAds bot and must
+own an unblocked workspace with the group membership check completed.
 
 When a trusted proxy cannot forward initData, set `ADS_OWNER_AUTH_SECRET` and
 `ADS_OWNER_AUTH_FALLBACK=true` to enable the legacy HMAC headers as a temporary

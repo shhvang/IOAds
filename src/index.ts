@@ -21,7 +21,8 @@ for (const row of db.prepare("SELECT tenantId FROM localUsers").all() as Array<{
 if (config.telegramApiId && config.telegramApiHash && config.sessionEncryptionKey) startWorkerPool();
 const app = express();
 app.get("/health", (_req, res) => res.json({ ok: true, service: "ads" }));
-app.get("/", (_req, res) => { try { res.type("html").send(readFileSync(resolve(process.cwd(), "web/index.html"), "utf8")); } catch { res.status(404).send("UI unavailable"); } });
+app.use("/assets", express.static(resolve(process.cwd(), "web/assets")));
+app.get(["/", "/mini"], (_req, res) => { try { res.type("html").send(readFileSync(resolve(process.cwd(), "web/index.html"), "utf8")); } catch { res.status(404).send("UI unavailable"); } });
 app.use("/rental/v1", createRentalRouter(db));
 app.use("/api", createApiRouter(db));
 if (config.rental) startRentalSync(db);
