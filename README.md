@@ -50,8 +50,10 @@ when paid campaigns use media, rich posts, or original buttons and previews.
 The bot archives incoming posts there and connected accounts copy from it.
 For a post forwarded to the IOAds bot, Pro and Business campaigns can select
 **Keep “Forwarded from”** in the campaign review or Mini App. Each sender
-forwards the archived post with its original attribution and needs access to
-the archive. Group-specific message overrides still use their own text.
+forwards the archived post with its original attribution. If a sender has not
+joined the configured archive, IOAds joins it using a short-lived invite. The
+bot needs permission to invite users, and senders can read the shared archive
+history. Group-specific message overrides still use their own text.
 Albums are refused because Telegram delivers their items separately. The
 archive must be separate from every campaign target. Without an archive,
 Free posts that cannot be sent inline are refused at creation. Paid posts that

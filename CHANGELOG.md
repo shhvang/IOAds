@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.3 - 2026-11-28
+
+### Fixed
+- Join the configured shared archive automatically when a sender needs it to forward a campaign post with its original attribution.
+
 ## 0.11.2 - 2026-11-28
 
 ### Fixed

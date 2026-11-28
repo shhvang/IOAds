@@ -4,6 +4,7 @@ import type * as Td from "tdlib-types";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { Api } from "grammy";
 import { backupClientAvailable, config } from "./config.js";
 
 configure({ tdjson: getTdjson() });
@@ -97,6 +98,36 @@ async function archiveMessage(current: Client, sourceChat: string, messageId: nu
   const tdMessageId = messageId * 1_048_576;
   if (!Number.isSafeInteger(tdMessageId) || tdMessageId <= 0) throw new Error("invalid archive message id");
   return { sourceId, tdMessageId };
+}
+
+async function readArchivedForward(current: Client, sourceChat: string, sourceId: number, messageId: number, senderId: number) {
+  const read = () => current.invoke({ _: "getMessage", chat_id: sourceId, message_id: messageId });
+  try {
+    return await read();
+  } catch (error) {
+    if (!/\b(?:chat|message) (?:is )?not found\b|CHANNEL_PRIVATE/i.test(String(error))) throw error;
+    if (!config.botToken || !config.archiveChat || sourceChat !== config.archiveChat) {
+      throw new Error("Sender cannot read the archived forward. Check archive access or reimport the post.", { cause: error });
+    }
+    const api = new Api(config.botToken, { apiRoot: config.telegramApiRoot, timeoutSeconds: 8 });
+    const member = await api.getChatMember(sourceId, senderId);
+    if (member.status !== "left") {
+      throw new Error(member.status === "kicked"
+        ? "Telegram has banned this sender from the archive channel."
+        : "The archived forward is unavailable to this sender. Check archive history or reimport the post.", { cause: error });
+    }
+    const invite = await api.createChatInviteLink(sourceId, { member_limit: 1, expire_date: Math.floor(Date.now() / 1000) + 60 });
+    try {
+      const joined = await current.invoke({ _: "joinChatByInviteLink", invite_link: invite.invite_link });
+      if (joined._ !== "chatJoinResultSuccess") throw new Error("Telegram requires approval for this sender to join the archive.");
+      if (joined.chat_id !== sourceId) throw new Error("Telegram returned an unexpected archive chat.");
+    } finally {
+      await api.revokeChatInviteLink(sourceId, invite.invite_link).catch(() => {
+        console.warn("Could not revoke the short-lived campaign archive invitation.");
+      });
+    }
+    return read();
+  }
 }
 
 function tdEntities(entities: Array<Record<string, unknown>>): Td.textEntity[] {
@@ -419,11 +450,7 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
     async forwardMessage(target, sourceChat, messageId) {
       const current = await ready();
       const { sourceId, tdMessageId } = await archiveMessage(current, sourceChat, messageId);
-      const source = await current.invoke({ _: "getMessage", chat_id: sourceId, message_id: tdMessageId }).catch((error: unknown) => {
-        if (/\b(?:chat|message) (?:is )?not found\b|CHANNEL_PRIVATE/i.test(String(error)))
-          throw new Error("Sender cannot read the archived forward. Check archive access or reimport the post.", { cause: error });
-        throw error;
-      });
+      const source = await readArchivedForward(current, sourceChat, sourceId, tdMessageId, userId);
       if (!source.forward_info) throw new Error("The archived post has no forward attribution. Reimport the forwarded message.");
       const forwarded = await current.invoke({ _: "forwardMessages", chat_id: chatId(target), from_chat_id: sourceId, message_ids: [tdMessageId], send_copy: false, remove_caption: false });
       if (!forwarded.messages[0]) throw new Error("Telegram could not forward this archived post. Check forwarding permissions and destination access.");
