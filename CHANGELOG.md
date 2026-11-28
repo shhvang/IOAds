@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.1 - 2026-11-28
+
+### Fixed
+- Open phone-code sign-in in the Mini App to keep Telegram login codes out of chat messages.
+- Accept codes delivered to a configured login email, allow Telegram to offer missed-call verification, and identify official-app-only delivery without showing a code prompt.
+- Check Telegram’s resend cooldown against the current authorization state and log delivery types without personal data.
+
 ## 0.11.0 - 2026-11-28
 
 ### Added

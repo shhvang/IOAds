@@ -4,7 +4,7 @@ import { ownerAuth, standaloneAccessIssue, standaloneWorkspace, type OwnerReques
 import { accountStatus, accounts, cancelLogin, loginComplete, loginStart, resendLoginCode, logout, deleteAccount, restoreAccount, canRestoreAccount } from "./services/account.js";
 import { syncGroups, setGroup, setGroupOverride } from "./services/groups.js";
 import { addTarget, campaignAudience, clearTargets, createCampaign, deleteCampaign, deleteTarget, detail, legacyPremiumSelectionIssue, listCampaigns, retryCampaignSenders, saveCampaignPost, selectAllTargets, setCampaignStatus, updateCampaign, updateTarget } from "./services/campaigns.js";
-import { config } from "./config.js";
+import { backupClientAvailable, config } from "./config.js";
 import { tenantLimits } from "./services/limits.js";
 import { standalonePostingIssue, tierRank } from "./services/plans.js";
 
@@ -45,7 +45,7 @@ export function createApiRouter(db: Database.Database): Router {
     const sentToday = deliveryDays[6]!.sent;
     const enabledGroups = (db.prepare("SELECT COUNT(*) AS n FROM groups WHERE tenantId=? AND chatKind='group' AND enabled=1").get(tid) as { n: number }).n;
     res.json({ data: { ...tenant, limits: tenantLimits(db, tid), botUsername: local ? config.botUsername || null : null,
-      standalone: Boolean(local), paidUntil: local?.paidUntil ?? null, archiveConfigured: Boolean(config.archiveChat), sentToday, enabledGroups, deliveryDays } });
+      standalone: Boolean(local), paidUntil: local?.paidUntil ?? null, archiveConfigured: Boolean(config.archiveChat), backupPhoneLogin: backupClientAvailable(), sentToday, enabledGroups, deliveryDays } });
   });
   router.get("/tenants/:tenantId/audience", (req, res) => res.json({ data: campaignAudience(db, req.params.tenantId) }));
   router.get("/tenants/:tenantId/campaigns/:id/review", (req, res) => {
@@ -95,7 +95,13 @@ export function createApiRouter(db: Database.Database): Router {
 
   router.get("/tenants/:tenantId/accounts", (req, res) => res.json({ data: accounts(db, req.params.tenantId) }));
   router.get("/tenants/:tenantId/account", (req, res) => res.json({ data: accountStatus(db, req.params.tenantId, typeof req.query.accountId === "string" ? req.query.accountId : undefined) }));
-  router.post("/tenants/:tenantId/accounts/login", async (req: OwnerRequest, res) => { try { res.json(await loginStart(db, req.tenantId!, bodyText(req.body.phone, "phone"), req.body.accountId === undefined ? undefined : bodyText(req.body.accountId, "accountId"))); } catch (error) { failure(res, error); } });
+  router.post("/tenants/:tenantId/accounts/login", async (req: OwnerRequest, res) => {
+    try {
+      const { phone, accountId, backup } = req.body;
+      if (backup !== undefined && typeof backup !== "boolean") throw new Error("backup must be a boolean");
+      res.json(await loginStart(db, req.tenantId!, bodyText(phone, "phone"), accountId === undefined ? undefined : bodyText(accountId, "accountId"), "phone", backup));
+    } catch (error) { failure(res, error); }
+  });
   router.post("/tenants/:tenantId/accounts/:accountId/resend", async (req: OwnerRequest, res) => {
     try { res.json(await resendLoginCode(db, req.tenantId!, bodyText(req.params.accountId, "accountId"))); } catch (error) { failure(res, error); }
   });

@@ -9,7 +9,7 @@ import { applyDesired, getTenant } from "./rental/store.js";
 import { tierRank } from "./services/plans.js";
 import { setGroup, syncGroups } from "./services/groups.js";
 import { createCampaign, addTarget, clearTargets, saveCampaignPost, selectAllTargets, setCampaignStatus } from "./services/campaigns.js";
-import { FakeTelegramAdapter, standardEmojiCopy, withStandardEmoji } from "./telegram.js";
+import { describeLoginCode, FakeTelegramAdapter, standardEmojiCopy, withStandardEmoji } from "./telegram.js";
 import type * as Td from "tdlib-types";
 import { setAdapterForTest, loginStart, loginComplete, qrLoginStatus, resendLoginCode, cancelLogin, deleteAccount, canRestoreAccount, restoreAccount, logout } from "./services/account.js";
 import { runSchedulerOnce } from "./services/scheduler.js";
@@ -245,6 +245,34 @@ setAdapterForTest("tenant-login", "owner-attempt", ownerAdapter);
 await loginStart(loginDb, "tenant-login", "+12345678904", "owner-attempt");
 await assert.rejects(() => loginComplete(loginDb, "tenant-login", "owner-attempt", "+12345678904", "12345"), /account operating this bot cannot be connected/);
 assert.equal(loginDb.prepare("SELECT 1 FROM accounts WHERE accountId='owner-attempt'").get(), undefined);
+const smsCode = { _: "authenticationCodeTypeSms", length: 5 } as const;
+const phoneCode = {
+  _: "authorizationStateWaitCode",
+  code_info: { _: "authenticationCodeInfo", phone_number: "+12345678901", type: smsCode, timeout: 30 },
+} as const;
+assert.match(describeLoginCode(phoneCode).deliveryHint!, /SMS/);
+const blockedCode = describeLoginCode({
+  ...phoneCode, code_info: {
+    ...phoneCode.code_info, next_type: smsCode,
+    type: { _: "authenticationCodeTypeFirebaseIos", length: 5, receipt: "", push_timeout: 30 },
+  },
+}, 1000);
+assert.equal(blockedCode.codeUnavailable, true);
+assert.equal(blockedCode.resendAt, 31_000);
+assert.match(blockedCode.deliveryHint!, /requires its official mobile app/);
+assert.match(describeLoginCode({
+  _: "authorizationStateWaitEmailCode",
+  allow_apple_id: false, allow_google_id: false,
+  code_info: { _: "emailAddressAuthenticationCodeInfo", email_address_pattern: "a***@example.com", length: 6 },
+}).deliveryHint!, /a\*\*\*@example\.com/);
+const unavailableAdapter = new FakeTelegramAdapter();
+unavailableAdapter.sendCode = async () => ({ phoneCodeHash: "fake-hash", ...blockedCode });
+setAdapterForTest("tenant-login", "unavailable-code-attempt", unavailableAdapter);
+const unavailable = await loginStart(loginDb, "tenant-login", "+12345678903", "unavailable-code-attempt");
+assert.equal(unavailable.sent, undefined);
+assert.equal(unavailable.codeUnavailable, true);
+await cancelLogin(loginDb, "tenant-login", "unavailable-code-attempt");
+
 // QR login uses the existing account lifecycle and restricts access to its owner.
 const qrAdapter = new FakeTelegramAdapter();
 setAdapterForTest("tenant-login", "qr-attempt", qrAdapter);

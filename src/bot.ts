@@ -17,7 +17,7 @@ import { back, button, editRich, editRichAt, escapeHtml, menu, replyRich, type B
 import { inlineResults, reusableRichMessage } from "./inline.js";
 import { registerAdminBot } from "./admin-bot.js";
 
-type Flow = { action: "phone" | "sending_code" | "code" | "password" | "verifying_code" | "qr" | "campaign" | "payment"; accountId?: string; campaignId?: number; phone?: string; code?: string; tier?: string; method?: PaymentMethod; paymentId?: number; uiMessageId?: number; returnToMiniApp?: boolean; loginMethod?: "qr"; qrMessageId?: number; resendAt?: number; backupClient?: boolean; backupBlocked?: boolean; };
+type Flow = { action: "phone" | "sending_code" | "code" | "password" | "verifying_code" | "qr" | "campaign" | "payment"; accountId?: string; campaignId?: number; phone?: string; code?: string; tier?: string; method?: PaymentMethod; paymentId?: number; uiMessageId?: number; returnToMiniApp?: boolean; loginMethod?: "qr"; qrMessageId?: number; resendAt?: number; codeUnavailable?: true; backupClient?: boolean; backupBlocked?: boolean; };
 type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
 type CachedInlineMedia = WithoutId<Extract<InlineQueryResult, { type: "photo" | "video" | "document" | "gif" | "mpeg4_gif" | "audio" | "voice" | "sticker" }>>;
 
@@ -70,11 +70,12 @@ function loginError(error: unknown): string {
   if (text.includes("QR LOGIN EXPIRED")) return "The QR login expired.";
   if (text.includes("QR_ACCOUNT_MISMATCH")) return "The QR code was scanned by a different account. Start again and use the sender account.";
   if (text.includes("ACCOUNT OPERATING THIS BOT")) return "Use a different Telegram account for the sender.";
-  if (text.includes("EMAIL_LOGIN_REQUIRED")) return "Telegram requires email verification for this attempt. Use QR sign-in from an existing Telegram session.";
+  if (text.includes("EMAIL_LOGIN_REQUIRED")) return "Telegram requires you to set up a login email for this account. Complete setup in Telegram and try again.";
+  if (text.includes("PHONE_CODE_OFFICIAL_APP_REQUIRED")) return "Telegram requires its official mobile app for this login. Sign in there first.";
   if (text.includes("TELEGRAM_REGISTRATION_REQUIRED")) return "This number needs an existing Telegram account. Register it in Telegram first.";
   if (text.includes("PHONE_NUMBER_INVALID")) return "Telegram rejected this phone number.";
   if (text.includes("PHONE_NUMBER_BANNED")) return "This phone number is restricted by Telegram.";
-  if (text.includes("PHONE_CODE_INVALID")) return "The code is incorrect.";
+  if (text.includes("CODE_INVALID")) return "The code is incorrect.";
   if (text.includes("PHONE_CODE_EXPIRED")) return "The code expired. Cancel and request a new one.";
   if (text.includes("SESSION_PASSWORD_NEEDED")) return "This account needs its 2FA password after the code.";
   if (text.includes("PASSWORD_HASH_INVALID")) return "The 2FA password is incorrect.";
@@ -151,6 +152,12 @@ export function startAdsBot(db: Database.Database): void {
       return url.protocol === "https:" ? url.toString() : null;
     } catch { return null; }
   })();
+  const phoneLoginButton = (accountId?: string): Button | undefined => {
+    if (!miniApp) return;
+    const url = new URL(miniApp);
+    url.hash = accountId ? `login/${encodeURIComponent(accountId)}` : "login";
+    return { text: "Use phone code", web_app: { url: url.toString() }, style: "primary" };
+  };
   const home = (primary: Button | null, privateChat: boolean, admin = false) => menu([
     ...(primary ? [[primary]] : []),
     ...(privateChat && miniApp ? [[{ text: "Open Mini App", web_app: { url: miniApp }, style: primary ? undefined : "primary", icon: "chart" } satisfies Button]] : []),
@@ -276,9 +283,10 @@ export function startAdsBot(db: Database.Database): void {
     [loginBack(userId)],
   ]);
   const showPhoneCode = (ctx: Context, flow: Flow, result: CodeDelivery) => {
-    const hint = result.deliveryHint ?? "Check the sender account’s Telegram app or SMS.";
-    const retry = result.resendAt === undefined ? "" : " Telegram may offer another code after its cooldown.";
-    return flowRich(ctx, flow, `<b>Enter the login code for •••• ${escapeHtml(flow.phone?.slice(-4))}</b>\n\n${escapeHtml(hint + retry)}`, {
+    const hint = result.deliveryHint ?? "Check the sender account for the code.";
+    const retry = result.resendAt === undefined ? "" : " You can request another code after Telegram’s cooldown.";
+    const title = result.codeUnavailable ? "Code unavailable" : `Enter the login code for •••• ${escapeHtml(flow.phone?.slice(-4))}`;
+    return flowRich(ctx, flow, `<b>${title}</b>\n\n${escapeHtml(hint + retry)}`, {
       parse_mode: "HTML", reply_markup: loginCodeMenu(ctx.from!.id, result.resendAt),
     });
   };
@@ -356,11 +364,20 @@ export function startAdsBot(db: Database.Database): void {
     await editRich(ctx, `<h2>${escapeHtml(title)}</h2><p><b>Status:</b> ${account.phone ? accountState(account.status) : "Incomplete login"}<br/><b>Campaigns:</b> ${linkedCampaigns}</p><p>${detail}</p>`, { parse_mode: "HTML", reply_markup: menu(rows) });
   };
   bot.callbackQuery(/^account:(.+)$/, async (ctx) => { await ctx.answerCallbackQuery(); await showAccount(ctx, ctx.match[1]!); });
-  bot.callbackQuery(/^reconnect:(.+)$/, async (ctx) => {
-    const accountId = ctx.match[1]!;
+  bot.callbackQuery(/^reconnect:(qr:)?(.+)$/, async (ctx) => {
+    const accountId = ctx.match[2]!;
     const account = accounts(db, tenantId(ctx.from.id)).find((item) => item.accountId === accountId && item.status === "logged_out" && item.phone);
     await ctx.answerCallbackQuery();
     if (!account) return showAccount(ctx, accountId);
+    const codeButton = phoneLoginButton(accountId);
+    if (!ctx.match[1] && ctx.chat?.type === "private" && codeButton) {
+      return editRich(ctx, `<b>Reconnect ${escapeHtml(account.phone)}</b>`, { parse_mode: "HTML", reply_markup: menu([
+        [codeButton], [button("Use QR sign-in", `reconnect:qr:${accountId}`)], [back(`account:${accountId}`, "Back to account")],
+      ]) });
+    }
+    if (ctx.match[1]) {
+      return showFlowPrompt(ctx, { action: "phone", accountId, loginMethod: "qr" }, "Enter the sender’s phone number with its country code to generate a sign-in QR.", { reply_markup: menu([[back("login:cancel", "Back to account")]]) });
+    }
     await showFlowPrompt(ctx, { action: "phone", accountId }, `<h2>Reconnect ${escapeHtml(account.phone)}</h2><p>Send this account’s phone number again with its country code. Telegram chooses the delivery method. Reconnecting keeps your existing campaigns linked to this account.</p>`, { parse_mode: "HTML", reply_markup: menu([[button("Use QR sign-in", "login:qr")], [back("login:cancel", "Back to account")]]) });
   });
   bot.callbackQuery(/^restore:(.+)$/, async (ctx) => {
@@ -402,11 +419,20 @@ export function startAdsBot(db: Database.Database): void {
       await ctx.answerCallbackQuery({ text: String(error instanceof Error ? error.message : error), show_alert: true });
     }
   });
-  bot.callbackQuery("connect", async (ctx) => {
+  bot.callbackQuery(/^connect(?::(qr))?$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     if (["phone", "sending_code", "code", "password", "verifying_code", "qr"].includes(flows.get(ctx.from.id)?.action ?? "")) {
       await editRich(ctx, "A login is already in progress. Finish it or cancel it before starting another account.", { reply_markup: menu([[loginBack(ctx.from.id)]]) });
       return;
+    }
+    const codeButton = phoneLoginButton();
+    if (!ctx.match[1] && ctx.chat?.type === "private" && codeButton) {
+      return editRich(ctx, "<b>Connect an account</b>\nChoose a sign-in method for your sender account.", { parse_mode: "HTML", reply_markup: menu([
+        [codeButton], [button("Use QR sign-in", "connect:qr")], [back("accounts", "Back to accounts")],
+      ]) });
+    }
+    if (ctx.match[1]) {
+      return showFlowPrompt(ctx, { action: "phone", loginMethod: "qr" }, "Enter the sender’s phone number with its country code to generate a sign-in QR.", { reply_markup: menu([[back("login:cancel", "Back to accounts")]]) });
     }
     await showFlowPrompt(ctx, { action: "phone" }, `<h2>Connect an account</h2><p><b>Step 1 of 3 · Phone number</b><br/>Send a different Telegram account’s number with country code, for example <code>+1234567890</code>. The account operating this bot cannot also be a sender.</p><p>Telegram chooses how to deliver the login code. You can also link the sender by QR.</p>`, { parse_mode: "HTML", reply_markup: menu([[button("Use QR sign-in", "login:qr")], [loginBack(ctx.from.id)]]) });
   });
@@ -422,7 +448,7 @@ export function startAdsBot(db: Database.Database): void {
       await ctx.answerCallbackQuery();
       try {
         const result = await resendLoginCode(db, tid, flow.accountId);
-        const next = { ...flow, resendAt: result.resendAt };
+        const next = { ...flow, resendAt: result.resendAt, codeUnavailable: result.codeUnavailable };
         flows.set(ctx.from.id, next);
         await showPhoneCode(ctx, next, result);
       } catch (error) {
@@ -910,7 +936,7 @@ export function startAdsBot(db: Database.Database): void {
             await cancelLogin(db, tenantId(ctx.from.id), result.accountId);
             return;
           }
-          const next: Flow = { action: result.qr ? "qr" : "code", accountId: result.accountId, phone, uiMessageId: progress, loginMethod: flow.loginMethod, resendAt: result.resendAt, backupClient: result.backupClient };
+          const next: Flow = { action: result.qr ? "qr" : "code", accountId: result.accountId, phone, uiMessageId: progress, loginMethod: flow.loginMethod, resendAt: result.resendAt, codeUnavailable: result.codeUnavailable, backupClient: result.backupClient };
           flows.set(ctx.from.id, next);
           if (result.qr) await showQrLogin(ctx, next, result.qr);
           else await showPhoneCode(ctx, next, result);
@@ -918,6 +944,10 @@ export function startAdsBot(db: Database.Database): void {
           clearInterval(action);
         }
       } else if (flow.action === "code" || flow.action === "password") {
+        if (flow.action === "code" && flow.codeUnavailable) {
+          await flowRich(ctx, flow, "Telegram’s selected delivery method is unavailable in IOAds.", { reply_markup: loginCodeMenu(ctx.from.id, flow.resendAt) });
+          return;
+        }
         const rawInput = ctx.message.text.trim();
         const inputCode = /^\d[\d\s]*$/.test(rawInput) ? rawInput.replace(/\s+/g, "") : rawInput;
         const code = flow.action === "password" ? flow.code : inputCode;

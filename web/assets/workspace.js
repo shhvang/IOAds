@@ -130,10 +130,12 @@ function showFeedback(message, error = false) {
 function errorMessage(error) {
   const value = String(error.message || "");
   if (error.status === 401) return "Your Telegram session expired or couldn’t be verified. Close this window and reopen IOAds from your bot.";
-  if (/PHONE_CODE_INVALID/.test(value)) return "That code didn’t match. Check the code from Telegram and try again.";
+  if (/CODE_INVALID/.test(value)) return "That code didn’t match. Check the code from Telegram and try again.";
   if (/PHONE_CODE_EXPIRED|login code was not requested/.test(value)) return "This code expired. Cancel this login and request a new code.";
   if (/PASSWORD_HASH_INVALID/.test(value)) return "That two-step verification password didn’t match.";
   if (/PHONE_NUMBER_INVALID/.test(value)) return "Check the phone number and include the country code.";
+  if (/EMAIL_LOGIN_REQUIRED/.test(value)) return "Telegram requires you to set up a login email for this account. Complete setup in Telegram and try again.";
+  if (/PHONE_CODE_OFFICIAL_APP_REQUIRED/.test(value)) return "Telegram requires its official mobile app for this login. Sign in there first.";
   if (/FLOOD_WAIT/.test(value)) return "Telegram is limiting requests. Wait a little before trying again.";
   if (/SESSION_ENCRYPTION_KEY/.test(value)) return "Account login is unavailable. Try again later.";
   if (value === "Failed to fetch") return "You’re offline or IOAds is unavailable. Try again when connected.";
@@ -486,15 +488,18 @@ function accountDetail(item, restorable) {
 function loginPage(item) {
   const login = state.login;
   const step = login?.step || "phone";
-  const title = { phone: item ? "Reconnect account" : "Connect account", code: "Enter Telegram code", password: "Two-step verification" }[step];
+  const codeUnavailable = step === "code" && login.codeUnavailable;
+  const title = { phone: item ? "Reconnect account" : "Connect account", code: codeUnavailable ? "Code unavailable" : "Enter Telegram code", password: "Two-step verification" }[step];
   const field = step === "phone" ? `<label class="field">Phone number<input name="phone" type="tel" autocomplete="tel" value="${html(item?.phone || "")}" placeholder="+1 555 0100" required></label>
-    <p class="hint">Use a separate Telegram account with its country code. Telegram sends a sign-in code to that account.</p>`
-    : step === "code" ? `<label class="field">Login code<input name="code" autocomplete="one-time-code" maxlength="128" required></label><p class="hint">${html(login.deliveryHint || "Enter the code Telegram sent to the account you’re connecting.")}</p>`
+    <p class="hint">Use a separate Telegram account with its country code. Telegram chooses where to deliver the code.</p>`
+    : step === "code" ? `<p class="hint">${html(login.deliveryHint || "Check the sender account for the login code.")}</p>
+      ${codeUnavailable ? "" : '<label class="field">Login code<input name="code" autocomplete="one-time-code" maxlength="128" required></label>'}`
     : '<label class="field">Telegram password<input name="password" type="password" autocomplete="current-password" required></label><p class="hint">This sender has two-step verification enabled.</p>';
   return (!login ? back("Accounts", item ? `account/${enc(item.accountId)}` : "accounts") : "") + heading(title) +
     `<form class="form-panel stack" data-form="login">${field}
-      <button class="action primary" type="submit">${step === "phone" ? "Send login code" : "Verify & connect"}</button>
-      ${step === "code" && login.resendAt !== undefined ? button("Request another code", { action: "resend-login" }) : ""}
+      ${codeUnavailable ? "" : `<button class="action primary" type="submit">${step === "phone" ? "Request login code" : "Verify & connect"}</button>`}
+      ${step === "phone" && state.overview?.backupPhoneLogin ? '<button class="action secondary" type="submit" value="backup">Request code with backup client</button>' : ""}
+      ${step === "code" && login.resendAt !== undefined ? button("Request another code", { action: "resend-login", style: codeUnavailable ? "primary" : "secondary" }) : ""}
       ${login ? button("Cancel login", { action: "cancel-login" }) : ""}
     </form>`;
 }
@@ -660,18 +665,20 @@ async function updated(message, to) {
   else await render();
   showFeedback(message);
 }
-async function submitLogin(values, id) {
+async function submitLogin(values, id, useBackupClient) {
   if (!state.login) {
     const phone = values.phone.replace(/[\s().-]/g, "");
     if (!/^\+[1-9]\d{6,14}$/.test(phone)) throw new Error("Include the country code, e.g. +15550100.");
-    const result = await api("/accounts/login", "POST", { phone, ...(id ? { accountId: decodeURIComponent(id) } : {}) });
-    state.login = { accountId: result.accountId, phone, step: "code", deliveryHint: result.deliveryHint, resendAt: result.resendAt };
+    const result = await api("/accounts/login", "POST", { phone, ...(id ? { accountId: decodeURIComponent(id) } : {}), ...(useBackupClient ? { backup: true } : {}) });
+    state.login = { accountId: result.accountId, phone, step: "code", deliveryHint: result.deliveryHint, resendAt: result.resendAt, codeUnavailable: result.codeUnavailable };
     telegram?.enableClosingConfirmation?.();
     await render(true);
     return;
   }
   const login = state.login;
-  const code = login.step === "code" ? values.code : login.code;
+  if (login.step === "code" && login.codeUnavailable) return;
+  const entered = values.code?.trim();
+  const code = login.step === "password" ? login.code : /^\d[\d\s]*$/.test(entered) ? entered.replace(/\s+/g, "") : entered;
   try {
     await api(`${accountPath(login.accountId)}/code`, "POST", { phone: login.phone, code, ...(values.password ? { password: values.password } : {}) });
   } catch (error) {
@@ -691,7 +698,7 @@ screen.addEventListener("submit", (event) => {
   const [, id] = route();
   void work(event.submitter, async () => {
     switch (form.dataset.form) {
-      case "login": return submitLogin(values, id);
+      case "login": return submitLogin(values, id, event.submitter?.value === "backup");
       case "create": {
         const { minutes, ...post } = values;
         const draft = await data("/campaigns", "POST", { ...post, intervalSeconds: Math.round(Number(minutes) * 60) });
@@ -867,7 +874,7 @@ document.addEventListener("click", (event) => {
         const seconds = Math.ceil((login.resendAt - Date.now()) / 1000);
         if (seconds > 0) throw new Error(`Try again in ${seconds} seconds.`);
         const result = await api(`${accountPath(login.accountId)}/resend`, "POST");
-        state.login = { ...login, deliveryHint: result.deliveryHint, resendAt: result.resendAt };
+        state.login = { ...login, deliveryHint: result.deliveryHint, resendAt: result.resendAt, codeUnavailable: result.codeUnavailable };
         return render(true);
       }
       case "cancel-login":

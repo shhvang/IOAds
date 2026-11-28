@@ -16,7 +16,7 @@ export interface TelegramDialog {
   kind: "group" | "channel";
 }
 
-export type CodeDelivery = { deliveryHint?: string; resendAt?: number };
+export type CodeDelivery = { deliveryHint?: string; resendAt?: number; codeUnavailable?: true };
 export type QrLogin = { state: "scan"; link: string } | { state: "password" | "ready" };
 
 export interface TelegramAdapter {
@@ -37,23 +37,42 @@ export interface TelegramAdapter {
   close(): Promise<void>;
 }
 
-type AuthPhase = "phone" | "code" | "password" | "qr" | "ready" | "closed";
+type AuthPhase = "phone" | "password" | "qr" | "ready" | "closed";
 type TdChat = Td.chat;
 
 function loginDeliveryHint(type: Td.AuthenticationCodeType): string | undefined {
   switch (type._) {
-    case "authenticationCodeTypeTelegramMessage": return "Check the verified Telegram service chat on a device signed in to the sender account.";
+    case "authenticationCodeTypeTelegramMessage": return "Open the verified Telegram service chat while signed in to the sender account. Check there for the login code.";
     case "authenticationCodeTypeSms":
     case "authenticationCodeTypeSmsWord":
-    case "authenticationCodeTypeSmsPhrase":
+    case "authenticationCodeTypeSmsPhrase": return "Telegram selected SMS for this login. Check the messages on the sender’s phone.";
     case "authenticationCodeTypeFirebaseAndroid":
-    case "authenticationCodeTypeFirebaseIos": return "Telegram selected SMS for this login. Check the messages on the sender’s phone.";
+    case "authenticationCodeTypeFirebaseIos": return undefined;
     case "authenticationCodeTypeCall": return "Telegram selected a phone call. Enter the code read out during the call.";
     case "authenticationCodeTypeFlashCall": return "Telegram selected a flash call. Enter the number shown for the incoming call.";
     case "authenticationCodeTypeMissedCall": return `Telegram selected a missed call. Enter the last ${type.length} digits of the caller’s number.`;
     case "authenticationCodeTypeFragment": return "Telegram selected Fragment for this login. Check the login code on Fragment.";
-    default: return undefined;
   }
+}
+
+export function describeLoginCode(state: Td.AuthorizationState, now = Date.now()): CodeDelivery {
+  if (state._ === "authorizationStateWaitEmailAddress") throw new Error("EMAIL_LOGIN_REQUIRED");
+  if (state._ === "authorizationStateWaitPremiumPurchase") throw new Error("PHONE_CODE_OFFICIAL_APP_REQUIRED");
+  if (state._ === "authorizationStateWaitRegistration") throw new Error("TELEGRAM_REGISTRATION_REQUIRED");
+  if (state._ === "authorizationStateWaitEmailCode") {
+    const address = state.code_info.email_address_pattern;
+    return { deliveryHint: `Check ${address && address !== "<unknown>" ? address : "your Telegram login email"} for the code.` };
+  }
+  if (state._ !== "authorizationStateWaitCode") throw new Error("Telegram did not return a login code prompt.");
+  const { type, next_type: next, timeout } = state.code_info;
+  const resendAt = next ? now + Math.max(0, timeout) * 1000 : undefined;
+  const deliveryHint = loginDeliveryHint(type);
+  if (deliveryHint) return { deliveryHint, resendAt };
+  return {
+    codeUnavailable: true,
+    deliveryHint: "Telegram selected an SMS method that requires its official mobile app. IOAds can’t send a code through that method.",
+    resendAt,
+  };
 }
 
 const sessionDirectory = (accountId: string): string => join(config.dataDir, "tdlib", createHash("sha256").update(accountId).digest("hex"));
@@ -165,14 +184,12 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
       sendWaiters.set(message.id, { resolve, reject, timer });
     });
   };
-  let deliveryHint: string | undefined;
-  let codePhone: string | undefined;
-  let resendAt: number | undefined;
   let resending = false;
-  const updateCodeInfo = (info: Td.authenticationCodeInfo): void => {
-    codePhone = info.phone_number;
-    deliveryHint = loginDeliveryHint(info.type);
-    resendAt = info.next_type ? Date.now() + info.timeout * 1000 : undefined;
+  const getCodeDelivery = (state: Td.AuthorizationState, request: "request" | "resend"): CodeDelivery => {
+    const delivery = state._ === "authorizationStateWaitCode" ? state.code_info.type._ : "none";
+    const next = state._ === "authorizationStateWaitCode" ? state.code_info.next_type?._ ?? "none" : "none";
+    console.info(`ads login code ${request}: client=${useBackupClient ? "backup" : "primary"} state=${state._} delivery=${delivery} next=${next}`);
+    return describeLoginCode(state);
   };
   const waitForPhase = async (...phases: AuthPhase[]): Promise<void> => {
     if (phases.includes(authPhase)) return;
@@ -200,10 +217,6 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
       const state = update.authorization_state;
       if (state._ !== "authorizationStateWaitTdlibParameters") firstAuthResolve();
       if (state._ === "authorizationStateWaitPhoneNumber") setPhase("phone");
-      if (state._ === "authorizationStateWaitCode") {
-        updateCodeInfo(state.code_info);
-        setPhase("code");
-      }
       if (state._ === "authorizationStateWaitOtherDeviceConfirmation") setPhase("qr");
       if (state._ === "authorizationStateWaitPassword") setPhase("password");
       if (state._ === "authorizationStateClosed") {
@@ -263,28 +276,26 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
       const initial = await td.invoke({ _: "getAuthorizationState" });
       if (initial._ === "authorizationStateReady") throw new Error("This account is already connected");
       if (initial._ !== "authorizationStateWaitPhoneNumber") throw new Error("Telegram is not ready for a phone number");
-      await td.invoke({ _: "setAuthenticationPhoneNumber", phone_number: phone });
+      await td.invoke({
+        _: "setAuthenticationPhoneNumber", phone_number: phone,
+        settings: { _: "phoneNumberAuthenticationSettings", allow_missed_call: true },
+      });
       const state = await td.invoke({ _: "getAuthorizationState" });
-      if (state._ === "authorizationStateWaitEmailAddress" || state._ === "authorizationStateWaitEmailCode")
-        throw new Error("EMAIL_LOGIN_REQUIRED");
-      if (state._ === "authorizationStateWaitRegistration") throw new Error("TELEGRAM_REGISTRATION_REQUIRED");
-      if (state._ !== "authorizationStateWaitCode") throw new Error("Telegram did not return a phone code prompt");
-      updateCodeInfo(state.code_info);
-      if (codePhone?.replace(/^\+/, "") !== phone.replace(/^\+/, "")) throw new Error("Telegram is waiting for a code for a different phone number");
-      return { phoneCodeHash: "tdlib", deliveryHint, resendAt };
+      if (state._ === "authorizationStateWaitCode" && state.code_info.phone_number.replace(/^\+/, "") !== phone.replace(/^\+/, ""))
+        throw new Error("Telegram is waiting for a code for a different phone number");
+      return { phoneCodeHash: "tdlib", ...getCodeDelivery(state, "request") };
     },
     async resendCode() {
-      if (currentPhase() !== "code" || resendAt === undefined) throw new Error("Telegram did not offer another delivery method for this request.");
-      const wait = Math.ceil((resendAt - Date.now()) / 1000);
-      if (wait > 0) throw new Error(`Try again in ${wait} seconds.`);
       if (resending) throw new Error("A code request is already in progress.");
       resending = true;
       try {
+        await waitForSession(firstAuth);
+        const current = await td.invoke({ _: "getAuthorizationState" });
+        if (current._ !== "authorizationStateWaitCode" || !current.code_info.next_type)
+          throw new Error("Telegram did not offer another delivery method for this request.");
+        if (current.code_info.timeout > 0) throw new Error(`Try again in ${current.code_info.timeout} seconds.`);
         await td.invoke({ _: "resendAuthenticationCode", reason: { _: "resendCodeReasonUserRequest" } });
-        const state = await td.invoke({ _: "getAuthorizationState" });
-        if (state._ !== "authorizationStateWaitCode") throw new Error("Telegram changed the login step. Cancel and start again.");
-        updateCodeInfo(state.code_info);
-        return { deliveryHint, resendAt };
+        return getCodeDelivery(await td.invoke({ _: "getAuthorizationState" }), "resend");
       } finally { resending = false; }
     },
     async startQr() {
@@ -302,6 +313,9 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
         if (state.code_info.phone_number.replace(/^\+/, "") !== phone.replace(/^\+/, ""))
           throw new Error("Telegram is waiting for a code for a different phone number");
         await td.invoke({ _: "checkAuthenticationCode", code });
+        state = await td.invoke({ _: "getAuthorizationState" });
+      } else if (state._ === "authorizationStateWaitEmailCode" && hash !== "tdlib:qr") {
+        await td.invoke({ _: "checkAuthenticationEmailCode", code: { _: "emailAddressAuthenticationCode", code } });
         state = await td.invoke({ _: "getAuthorizationState" });
       }
       if (state._ === "authorizationStateWaitPassword") {

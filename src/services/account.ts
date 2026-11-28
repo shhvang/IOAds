@@ -103,11 +103,12 @@ export async function loginStart(db: Database.Database, tenantId: string, phone:
   if (isTenantBlocked(db, tenantId)) throw new Error("user is blocked");
   if (!config.sessionEncryptionKey) throw new Error("SESSION_ENCRYPTION_KEY is required before login");
   const accountId = requestedAccountId ?? randomUUID();
-  const owned = db.prepare("SELECT tenantId, status, telegramUserId, useBackupClient FROM accounts WHERE accountId = ?").get(accountId) as { tenantId: string; status: string; telegramUserId: number | null; useBackupClient: number } | undefined;
+  const owned = db.prepare("SELECT tenantId, status, phone, telegramUserId, useBackupClient FROM accounts WHERE accountId = ?").get(accountId) as { tenantId: string; status: string; phone: string | null; telegramUserId: number | null; useBackupClient: number } | undefined;
   if (owned && owned.tenantId !== tenantId) throw new Error("account not found");
   if (owned?.telegramUserId === ownerId(db, tenantId)) throw new Error(ownerAccountError);
   if (owned?.status === "active" || owned?.status === "limit_paused") throw new Error("account is already connected");
   if (!/^\+[1-9]\d{6,14}$/.test(phone)) throw new Error("PHONE_NUMBER_INVALID");
+  if (owned?.phone && owned.phone !== phone) throw new Error("Enter the phone number already linked to this account.");
   if (Number((db.prepare("SELECT COUNT(*) AS n FROM accounts WHERE tenantId = ? AND accountId != ? AND (status = 'active' OR status = 'connecting')").get(tenantId, accountId) as { n: number }).n) >= limitFor(db, tenantId, "accounts")) throw new Error("account limit reached");
   const useBackupClient = backup ?? Boolean(owned?.useBackupClient);
   if (useBackupClient && !backupClientAvailable()) throw new Error("The backup Telegram client is unavailable.");
@@ -127,7 +128,8 @@ export async function loginStart(db: Database.Database, tenantId: string, phone:
     const saved = db.prepare("UPDATE accounts SET phoneCodeHash = ?, updatedAt = ? WHERE tenantId = ? AND accountId = ? AND status = 'connecting'").run(result.phoneCodeHash, now(), tenantId, accountId);
     if (!saved.changes) throw new Error("login was cancelled");
     if (qr) return { accountId, qr, backupClient: useBackupClient };
-    return { accountId, sent: true, deliveryHint: result.deliveryHint, resendAt: result.resendAt, backupClient: useBackupClient };
+    const { deliveryHint, resendAt, codeUnavailable } = result;
+    return { accountId, sent: codeUnavailable ? undefined : true, deliveryHint, resendAt, codeUnavailable, backupClient: useBackupClient };
   } catch (error) {
     db.prepare("UPDATE accounts SET status = 'logged_out', loginPhone = NULL, phoneCodeHash = NULL, updatedAt = ? WHERE tenantId = ? AND accountId = ? AND status = 'connecting'").run(now(), tenantId, accountId);
     await adapter.logout().catch(() => undefined);

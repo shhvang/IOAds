@@ -133,6 +133,9 @@ retry and a duplicate post.
 
 Telegram chooses where to deliver a phone login code. IOAds shows the selected
 method and offers another request when Telegram supplies a retry method.
+Choose **Use phone code** in the private IOAds bot chat to enter the code in
+the Mini App. Telegram can invalidate login codes sent as chat messages.
+If Telegram selects an email code, use the login email shown on the code screen.
 In the private IOAds bot chat, **Use QR sign-in** lets a signed-in Telegram
 device link the sender from **Settings → Devices → Link Desktop Device**.
 Enter the sender number first, then scan the QR from that account and tap
@@ -140,7 +143,7 @@ Enter the sender number first, then scan the QR from that account and tap
 
 For a backup phone client, configure `ADS_BACKUP_TELEGRAM_API_ID` and
 `ADS_BACKUP_TELEGRAM_API_HASH` from a separate Telegram API application.
-The bot offers **Try backup client** during phone login. Keep those credentials
+The Mini App offers **Request code with backup client** during phone login. Keep those credentials
 available for any senders connected through that client. Telegram still controls
 delivery and rate limits for both clients.
 
