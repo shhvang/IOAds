@@ -34,6 +34,9 @@ function account(tenantId: string, accountId: string): TelegramAdapter {
   const invoke = (method: string, args: unknown[]) => call("account", args, tenantId, accountId, method);
   return {
     sendCode: (phone) => invoke("sendCode", [phone]),
+    resendCode: () => invoke("resendCode", []),
+    startQr: () => invoke("startQr", []),
+    qrStatus: () => invoke("qrStatus", []),
     signIn: (phone, hash, code, password) => invoke("signIn", [phone, hash, code, password]),
     resumeSession: () => invoke("resumeSession", []),
     profile: () => invoke("profile", []),

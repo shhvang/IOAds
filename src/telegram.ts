@@ -4,7 +4,7 @@ import type * as Td from "tdlib-types";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { config } from "./config.js";
+import { backupClientAvailable, config } from "./config.js";
 
 configure({ tdjson: getTdjson() });
 
@@ -16,8 +16,14 @@ export interface TelegramDialog {
   kind: "group" | "channel";
 }
 
+export type CodeDelivery = { deliveryHint?: string; resendAt?: number };
+export type QrLogin = { state: "scan"; link: string } | { state: "password" | "ready" };
+
 export interface TelegramAdapter {
-  sendCode(phone: string): Promise<{ phoneCodeHash: string; deliveryHint?: string }>;
+  sendCode(phone: string): Promise<{ phoneCodeHash: string } & CodeDelivery>;
+  resendCode(): Promise<CodeDelivery>;
+  startQr(): Promise<QrLogin>;
+  qrStatus(): Promise<QrLogin>;
   signIn(phone: string, phoneCodeHash: string, code: string, password?: string): Promise<{ session: string; userId: number; displayName: string; username?: string | null }>;
   resumeSession(): Promise<{ userId: number; displayName: string; username?: string | null } | null>;
   profile(): Promise<{ userId: number; displayName: string; username?: string | null }>;
@@ -31,7 +37,7 @@ export interface TelegramAdapter {
   close(): Promise<void>;
 }
 
-type AuthType = "phone" | "code" | "password";
+type AuthPhase = "phone" | "code" | "password" | "qr" | "ready" | "closed";
 type TdChat = Td.chat;
 
 function loginDeliveryHint(type: Td.AuthenticationCodeType): string | undefined {
@@ -42,9 +48,9 @@ function loginDeliveryHint(type: Td.AuthenticationCodeType): string | undefined 
     case "authenticationCodeTypeSmsPhrase":
     case "authenticationCodeTypeFirebaseAndroid":
     case "authenticationCodeTypeFirebaseIos": return "Telegram selected SMS for this login. Check the messages on the sender’s phone.";
-    case "authenticationCodeTypeCall":
-    case "authenticationCodeTypeFlashCall":
-    case "authenticationCodeTypeMissedCall": return "Telegram selected a phone call for this login. Check the sender’s incoming calls.";
+    case "authenticationCodeTypeCall": return "Telegram selected a phone call. Enter the code read out during the call.";
+    case "authenticationCodeTypeFlashCall": return "Telegram selected a flash call. Enter the number shown for the incoming call.";
+    case "authenticationCodeTypeMissedCall": return `Telegram selected a missed call. Enter the last ${type.length} digits of the caller’s number.`;
     case "authenticationCodeTypeFragment": return "Telegram selected Fragment for this login. Check the login code on Fragment.";
     default: return undefined;
   }
@@ -110,7 +116,8 @@ export function standardEmojiCopy(content: Td.MessageContent, sourceId: number, 
 }
 
 
-export function createTelegramAdapter(accountId: string): TelegramAdapter {
+export function createTelegramAdapter(accountId: string, useBackupClient = false): TelegramAdapter {
+  if (useBackupClient && !backupClientAvailable()) throw new Error("The backup Telegram client is unavailable.");
   if (!config.telegramApiId || !config.telegramApiHash) throw new Error("TELEGRAM_API_ID and TELEGRAM_API_HASH are required");
   if (!config.sessionEncryptionKey) throw new Error("SESSION_ENCRYPTION_KEY is required before login");
   const directory = sessionDirectory(accountId);
@@ -120,17 +127,11 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
   let displayName = "";
   let username: string | null = null;
   let userPremium = false;
-  let authReadyDone = false;
-  let previouslyAuthorized = false;
   let authError: Error | null = null;
-  let authPhase: AuthType | "ready" | "closed" = "phone";
+  let authPhase: AuthPhase = "phone";
   let firstAuthResolve!: () => void;
   const firstAuth = new Promise<void>((resolve) => { firstAuthResolve = resolve; });
-  let phaseVersion = 0;
-  const authWaiters = new Map<AuthType, { resolve(value: string): void; reject(error: Error): void }>();
-  const authInputs = new Map<AuthType, string>();
-  const authRequests: Record<AuthType, number> = { phone: 0, code: 0, password: 0 };
-  const phaseWaiters: Array<{ phases: Array<AuthType | "ready" | "closed">; resolve(): void }> = [];
+  const phaseWaiters: Array<{ phases: AuthPhase[]; resolve(): void }> = [];
   let authReadyResolve!: () => void;
   let authReadyReject!: (error: Error) => void;
   const authReady = new Promise<void>((resolve, reject) => { authReadyResolve = resolve; authReadyReject = reject; });
@@ -164,31 +165,27 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
       sendWaiters.set(message.id, { resolve, reject, timer });
     });
   };
-  const ask = (type: AuthType): Promise<string> => {
-    const value = authInputs.get(type);
-    if (value !== undefined) { authInputs.delete(type); return Promise.resolve(value); }
-    return new Promise((resolve, reject) => authWaiters.set(type, { resolve, reject }));
-  };
-  const provide = (type: AuthType, value: string): void => {
-    const waiter = authWaiters.get(type);
-    if (waiter) { authWaiters.delete(type); waiter.resolve(value); }
-    else authInputs.set(type, value);
-  };
-  const waitAuth = (type: AuthType): Promise<string> => { authRequests[type] += 1; return ask(type); };
   let deliveryHint: string | undefined;
-  const waitForPhase = async (...phases: Array<AuthType | "ready" | "closed">): Promise<void> => {
+  let codePhone: string | undefined;
+  let resendAt: number | undefined;
+  let resending = false;
+  const updateCodeInfo = (info: Td.authenticationCodeInfo): void => {
+    codePhone = info.phone_number;
+    deliveryHint = loginDeliveryHint(info.type);
+    resendAt = info.next_type ? Date.now() + info.timeout * 1000 : undefined;
+  };
+  const waitForPhase = async (...phases: AuthPhase[]): Promise<void> => {
     if (phases.includes(authPhase)) return;
     await new Promise<void>((resolve) => phaseWaiters.push({ phases, resolve }));
   };
   const setPhase = (phase: typeof authPhase): void => {
     authPhase = phase;
-    phaseVersion += 1;
     for (let i = phaseWaiters.length - 1; i >= 0; i -= 1) if (phaseWaiters[i]!.phases.includes(phase)) phaseWaiters.splice(i, 1)[0]!.resolve();
   };
   const currentPhase = (): typeof authPhase => authPhase;
   const td = createClient({
-    apiId: config.telegramApiId,
-    apiHash: config.telegramApiHash,
+    apiId: useBackupClient ? config.backupTelegramApiId : config.telegramApiId,
+    apiHash: useBackupClient ? config.backupTelegramApiHash : config.telegramApiHash,
     databaseDirectory: directory,
     filesDirectory: join(directory, "files"),
     databaseEncryptionKey: config.sessionEncryptionKey,
@@ -201,29 +198,24 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
     if (update._ === "updateMessageSendFailed") finishSend(update.old_message_id, sendError(update.error.code, update.error.message));
     if (update._ === "updateAuthorizationState") {
       const state = update.authorization_state;
-      if (["authorizationStateWaitPhoneNumber", "authorizationStateWaitCode", "authorizationStateWaitPassword", "authorizationStateClosed", "authorizationStateReady"].includes(state._)) firstAuthResolve();
+      if (state._ !== "authorizationStateWaitTdlibParameters") firstAuthResolve();
       if (state._ === "authorizationStateWaitPhoneNumber") setPhase("phone");
       if (state._ === "authorizationStateWaitCode") {
-        deliveryHint = loginDeliveryHint(state.code_info.type);
+        updateCodeInfo(state.code_info);
         setPhase("code");
       }
+      if (state._ === "authorizationStateWaitOtherDeviceConfirmation") setPhase("qr");
       if (state._ === "authorizationStateWaitPassword") setPhase("password");
-      if (state._ === "authorizationStateClosed") setPhase("closed");
+      if (state._ === "authorizationStateClosed") {
+        setPhase("closed");
+        authReadyReject(new Error("Telegram closed the login session"));
+      }
       if (state._ === "authorizationStateReady") {
         setPhase("ready");
-        previouslyAuthorized = true;
-        void td.invoke({ _: "getMe" }).then((me) => { userId = me.id; displayName = [me.first_name, me.last_name].filter(Boolean).join(" ").trim(); username = me.usernames?.active_usernames[0] ?? null; userPremium = me.is_premium; authReadyDone = true; authReadyResolve(); }).catch(authReadyReject);
+        void td.invoke({ _: "getMe" }).then((me) => { userId = me.id; displayName = [me.first_name, me.last_name].filter(Boolean).join(" ").trim(); username = me.usernames?.active_usernames[0] ?? null; userPremium = me.is_premium; authReadyResolve(); }).catch(authReadyReject);
       }
     }
   });
-  const login = td.login({
-    getPhoneNumber: () => waitAuth("phone"),
-    getAuthCode: () => waitAuth("code"),
-    getPassword: () => waitAuth("password"),
-    getEmailAddress: () => Promise.reject(new Error("email login is not supported yet")),
-    getEmailCode: () => Promise.reject(new Error("email login is not supported yet")),
-  });
-  void login.catch((error) => { authError = error; authReadyReject(error); });
   const waitForSession = async (promise: Promise<void>): Promise<void> => {
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -238,6 +230,16 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
     await waitForSession(authReady);
     if (authPhase !== "ready") throw new Error("Telegram session is not authorized. Reconnect this sender account.");
     return td;
+  };
+  const qrStatus = async (): Promise<QrLogin> => {
+    await waitForSession(firstAuth);
+    const state = await td.invoke({ _: "getAuthorizationState" });
+    switch (state._) {
+      case "authorizationStateWaitOtherDeviceConfirmation": return { state: "scan", link: state.link };
+      case "authorizationStateWaitPassword": return { state: "password" };
+      case "authorizationStateReady": return { state: "ready" };
+      default: throw new Error("QR login expired. Cancel and start again.");
+    }
   };
   return {
     async resumeSession() {
@@ -256,34 +258,65 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
       return { userId, displayName, username };
     },
     async sendCode(phone) {
-      await waitForPhase("phone", "closed");
-      if (previouslyAuthorized) throw new Error("This account is already connected");
-      if (authPhase !== "phone") throw new Error("Telegram is not ready for a phone number");
-      provide("phone", phone);
-      await waitForPhase("code", "closed");
+      await waitForSession(firstAuth);
       if (authError) throw authError;
-       if (currentPhase() === "closed") throw new Error("Telegram closed the login session");
-      return { phoneCodeHash: "tdlib", deliveryHint };
+      const initial = await td.invoke({ _: "getAuthorizationState" });
+      if (initial._ === "authorizationStateReady") throw new Error("This account is already connected");
+      if (initial._ !== "authorizationStateWaitPhoneNumber") throw new Error("Telegram is not ready for a phone number");
+      await td.invoke({ _: "setAuthenticationPhoneNumber", phone_number: phone });
+      const state = await td.invoke({ _: "getAuthorizationState" });
+      if (state._ === "authorizationStateWaitEmailAddress" || state._ === "authorizationStateWaitEmailCode")
+        throw new Error("EMAIL_LOGIN_REQUIRED");
+      if (state._ === "authorizationStateWaitRegistration") throw new Error("TELEGRAM_REGISTRATION_REQUIRED");
+      if (state._ !== "authorizationStateWaitCode") throw new Error("Telegram did not return a phone code prompt");
+      updateCodeInfo(state.code_info);
+      if (codePhone?.replace(/^\+/, "") !== phone.replace(/^\+/, "")) throw new Error("Telegram is waiting for a code for a different phone number");
+      return { phoneCodeHash: "tdlib", deliveryHint, resendAt };
     },
-    async signIn(_phone, _hash, code, password) {
-      authError = null;
-      if (authPhase === "password") {
+    async resendCode() {
+      if (currentPhase() !== "code" || resendAt === undefined) throw new Error("Telegram did not offer another delivery method for this request.");
+      const wait = Math.ceil((resendAt - Date.now()) / 1000);
+      if (wait > 0) throw new Error(`Try again in ${wait} seconds.`);
+      if (resending) throw new Error("A code request is already in progress.");
+      resending = true;
+      try {
+        await td.invoke({ _: "resendAuthenticationCode", reason: { _: "resendCodeReasonUserRequest" } });
+        const state = await td.invoke({ _: "getAuthorizationState" });
+        if (state._ !== "authorizationStateWaitCode") throw new Error("Telegram changed the login step. Cancel and start again.");
+        updateCodeInfo(state.code_info);
+        return { deliveryHint, resendAt };
+      } finally { resending = false; }
+    },
+    async startQr() {
+      await waitForSession(firstAuth);
+      if (currentPhase() !== "phone") throw new Error("Cancel this login and start a new QR login.");
+      await td.invoke({ _: "requestQrCodeAuthentication", other_user_ids: [] });
+      await waitForSession(waitForPhase("qr", "password", "ready", "closed"));
+      return qrStatus();
+    },
+    qrStatus,
+    async signIn(phone, hash, code, password) {
+      await waitForSession(firstAuth);
+      let state = await td.invoke({ _: "getAuthorizationState" });
+      if (state._ === "authorizationStateWaitCode" && hash !== "tdlib:qr") {
+        if (state.code_info.phone_number.replace(/^\+/, "") !== phone.replace(/^\+/, ""))
+          throw new Error("Telegram is waiting for a code for a different phone number");
+        await td.invoke({ _: "checkAuthenticationCode", code });
+        state = await td.invoke({ _: "getAuthorizationState" });
+      }
+      if (state._ === "authorizationStateWaitPassword") {
         if (!password) throw new Error("SESSION_PASSWORD_NEEDED");
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        const request = authRequests.password;
-        provide("password", password);
-        while (authRequests.password === request && !["ready", "closed"].includes(currentPhase())) await new Promise((resolve) => setTimeout(resolve, 50));
-        if (authRequests.password > request) throw new Error("PASSWORD_HASH_INVALID");
-      } else if (authPhase === "code") {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        const request = authRequests.code;
-        provide("code", code);
-        while (authRequests.code === request && !["ready", "password", "closed"].includes(currentPhase())) await new Promise((resolve) => setTimeout(resolve, 50));
-        if (authRequests.code > request) throw new Error("PHONE_CODE_INVALID");
-        if (currentPhase() === "password") throw new Error("SESSION_PASSWORD_NEEDED");
-      } else throw new Error("Telegram is not waiting for a login code");
-      if (currentPhase() === "closed") throw new Error("Telegram closed the login session");
-      await ready();
+        await td.invoke({ _: "checkAuthenticationPassword", password });
+        state = await td.invoke({ _: "getAuthorizationState" });
+      }
+      if (state._ === "authorizationStateWaitRegistration") throw new Error("TELEGRAM_REGISTRATION_REQUIRED");
+      if (state._ !== "authorizationStateReady") throw new Error("Telegram is not waiting for a login code");
+      await waitForSession(waitForPhase("ready", "closed"));
+      const current = await ready();
+      if (hash === "tdlib:qr") {
+        const me = await current.invoke({ _: "getMe" });
+        if (me.phone_number.replace(/^\+/, "") !== phone.replace(/^\+/, "")) throw new Error("QR_ACCOUNT_MISMATCH");
+      }
       return { session: `tdlib:${accountId}`, userId, displayName, username };
     },
     async dialogs() {
@@ -389,18 +422,22 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
     },
     async logout() {
       const current = client;
-      for (const waiter of authWaiters.values()) waiter.reject(new Error("login cancelled"));
-      authWaiters.clear();
-      for (const type of ["phone", "code", "password"] as const) authInputs.delete(type);
+      if (current && !current.isClosed()) {
+        await waitForSession(firstAuth).catch(async (error: unknown) => {
+          await current.close().catch(() => undefined);
+          throw error;
+        });
+      }
+      const authorized = currentPhase() === "ready";
       for (const waiter of phaseWaiters.splice(0)) waiter.resolve();
       for (const waiter of sendWaiters.values()) { clearTimeout(waiter.timer); waiter.reject(new Error("sender client closed")); }
       sendWaiters.clear();
       sendResults.clear();
       setPhase("closed");
       if (!current || current.isClosed()) { client = null; rmSync(directory, { recursive: true, force: true }); return; }
-      let loggedOut = !authReadyDone;
+      let loggedOut = !authorized;
       try {
-        if (authReadyDone) { await current.invoke({ _: "logOut" }); loggedOut = true; }
+        if (authorized) { await current.invoke({ _: "logOut" }); loggedOut = true; }
       } finally {
         try { await current.close(); }
         finally {
@@ -411,9 +448,6 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
     },
     async close() {
       const current = client;
-      for (const waiter of authWaiters.values()) waiter.reject(new Error("sender client closed"));
-      authWaiters.clear();
-      for (const type of ["phone", "code", "password"] as const) authInputs.delete(type);
       for (const waiter of phaseWaiters.splice(0)) waiter.resolve();
       for (const waiter of sendWaiters.values()) { clearTimeout(waiter.timer); waiter.reject(new Error("sender client closed")); }
       sendWaiters.clear();
@@ -430,6 +464,9 @@ export class FakeTelegramAdapter implements TelegramAdapter {
   readonly inlineSent: Array<{ chatId: string; query: string }> = [];
   readonly groups: TelegramDialog[] = [];
   async sendCode(_phone: string): Promise<{ phoneCodeHash: string }> { return { phoneCodeHash: "fake-hash" }; }
+  async resendCode(): Promise<CodeDelivery> { return {}; }
+  async startQr(): Promise<QrLogin> { return this.qrStatus(); }
+  async qrStatus(): Promise<QrLogin> { return { state: "scan", link: "tg://login?token=test" }; }
   async signIn(_phone: string, _phoneCodeHash: string, _code: string, _password?: string): Promise<{ session: string; userId: number; displayName: string }> { return { session: "fake-session", userId: 1, displayName: "Test Account" }; }
   async resumeSession(): Promise<{ userId: number; displayName: string } | null> { return { userId: 1, displayName: "Test Account" }; }
   async profile(): Promise<{ userId: number; displayName: string }> { return { userId: 1, displayName: "Test Account" }; }

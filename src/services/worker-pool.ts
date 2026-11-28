@@ -68,7 +68,7 @@ export function workerPoolStatus(): Array<{ index: number; running: boolean; pen
   return (shards ?? []).map((shard, index) => ({ index, running: Boolean(shard.child?.connected), pending: shard.pending.size, failures: shard.failures, restarting: Boolean(shard.restart) }));
 }
 
-function call(accountId: string, method: Method, args: unknown[]): Promise<any> {
+function dispatch(accountId: string, useBackupClient: boolean, method: Method, args: unknown[]): Promise<any> {
   if (!shards) throw new Error("sender workers are unavailable");
   const digest = createHash("sha256").update(accountId).digest();
   const index = digest.readUInt32BE(0) % shards.length;
@@ -84,7 +84,7 @@ function call(accountId: string, method: Method, args: unknown[]): Promise<any> 
       if (method !== "close" && shard.child === child) child.kill("SIGKILL");
     }, method === "close" ? 15_000 : 75_000);
     shard.pending.set(id, { resolve, reject, timer });
-    child.send({ id, accountId, method, args }, (error) => {
+    child.send({ id, accountId, useBackupClient, method, args }, (error) => {
       if (!error) return;
       shard.pending.delete(id);
       clearTimeout(timer);
@@ -93,20 +93,24 @@ function call(accountId: string, method: Method, args: unknown[]): Promise<any> 
   });
 }
 
-export function remoteAdapterFor(accountId: string): TelegramAdapter | null {
+export function remoteAdapterFor(accountId: string, useBackupClient = false): TelegramAdapter | null {
   if (!shards) return null;
+  const call = (method: Method, args: unknown[]) => dispatch(accountId, useBackupClient, method, args);
   return {
-    sendCode: (phone: string) => call(accountId, "sendCode", [phone]),
-    signIn: (phone: string, hash: string, code: string, password?: string) => call(accountId, "signIn", [phone, hash, code, password]),
-    resumeSession: () => call(accountId, "resumeSession", []),
-    profile: () => call(accountId, "profile", []),
-    dialogs: (): Promise<TelegramDialog[]> => call(accountId, "dialogs", []),
-    canPost: (chatId: string) => call(accountId, "canPost", [chatId]),
-    sendMessage: (chatId: string, message: string, entities?: Array<Record<string, unknown>>) => call(accountId, "sendMessage", [chatId, message, entities]),
-    copyMessage: (chatId: string, sourceChatId: string, messageId: number, requiresPremium?: boolean) => call(accountId, "copyMessage", [chatId, sourceChatId, messageId, requiresPremium]),
-    forwardMessage: (chatId: string, sourceChatId: string, messageId: number) => call(accountId, "forwardMessage", [chatId, sourceChatId, messageId]),
-    sendInline: (chatId: string, query: string) => call(accountId, "sendInline", [chatId, query]),
-    logout: () => call(accountId, "logout", []),
-    close: () => call(accountId, "close", []),
+    sendCode: (phone: string) => call("sendCode", [phone]),
+    resendCode: () => call("resendCode", []),
+    startQr: () => call("startQr", []),
+    qrStatus: () => call("qrStatus", []),
+    signIn: (phone: string, hash: string, code: string, password?: string) => call("signIn", [phone, hash, code, password]),
+    resumeSession: () => call("resumeSession", []),
+    profile: () => call("profile", []),
+    dialogs: (): Promise<TelegramDialog[]> => call("dialogs", []),
+    canPost: (chatId: string) => call("canPost", [chatId]),
+    sendMessage: (chatId: string, message: string, entities?: Array<Record<string, unknown>>) => call("sendMessage", [chatId, message, entities]),
+    copyMessage: (chatId: string, sourceChatId: string, messageId: number, requiresPremium?: boolean) => call("copyMessage", [chatId, sourceChatId, messageId, requiresPremium]),
+    forwardMessage: (chatId: string, sourceChatId: string, messageId: number) => call("forwardMessage", [chatId, sourceChatId, messageId]),
+    sendInline: (chatId: string, query: string) => call("sendInline", [chatId, query]),
+    logout: () => call("logout", []),
+    close: () => call("close", []),
   };
 }

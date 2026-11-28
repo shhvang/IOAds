@@ -1,16 +1,17 @@
 import { config } from "./config.js";
 import { createTelegramAdapter, type TelegramAdapter } from "./telegram.js";
 
-type Request = { id: number; accountId: string; method: keyof TelegramAdapter; args: unknown[] };
-type Entry = { adapter: TelegramAdapter; active: number; lastUsed: number; sendTail: Promise<unknown> };
+type Request = { id: number; accountId: string; useBackupClient: boolean; method: keyof TelegramAdapter; args: unknown[] };
+type Entry = { adapter: TelegramAdapter; useBackupClient: boolean; active: number; lastUsed: number; sendTail: Promise<unknown> };
 const entries = new Map<string, Entry>();
 
-function entryFor(accountId: string): Entry {
+function entryFor(accountId: string, useBackupClient: boolean): Entry {
   let entry = entries.get(accountId);
   if (!entry) {
-    entry = { adapter: createTelegramAdapter(accountId), active: 0, lastUsed: Date.now(), sendTail: Promise.resolve() };
+    entry = { adapter: createTelegramAdapter(accountId, useBackupClient), useBackupClient, active: 0, lastUsed: Date.now(), sendTail: Promise.resolve() };
     entries.set(accountId, entry);
   }
+  if (entry.useBackupClient !== useBackupClient) throw new Error("The previous Telegram client is still closing. Try again shortly.");
   entry.lastUsed = Date.now();
   return entry;
 }
@@ -18,7 +19,7 @@ function entryFor(accountId: string): Entry {
 async function handle(request: Request): Promise<void> {
   let entry: Entry | undefined;
   try {
-    entry = entryFor(request.accountId);
+    entry = entryFor(request.accountId, request.useBackupClient);
     entry.active += 1;
     const current = entry;
     const invoke = () => (current.adapter[request.method] as (...args: unknown[]) => Promise<unknown>)(...request.args);
@@ -28,7 +29,7 @@ async function handle(request: Request): Promise<void> {
   } catch (error) {
     process.send?.({ id: request.id, ok: false, error: String(error) });
   } finally {
-    if (request.method === "logout" || request.method === "close") entries.delete(request.accountId);
+    if (entry && entries.get(request.accountId) === entry && (request.method === "logout" || request.method === "close")) entries.delete(request.accountId);
     if (entry) { entry.active -= 1; entry.lastUsed = Date.now(); }
   }
 }

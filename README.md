@@ -129,6 +129,21 @@ retry transient errors with backoff. As with campaign deliveries, a crash
 after Telegram accepts a send but before SQLite records success can cause a
 retry and a duplicate post.
 
+## Connecting a sender
+
+Telegram chooses where to deliver a phone login code. IOAds shows the selected
+method and offers another request when Telegram supplies a retry method.
+In the private IOAds bot chat, **Use QR sign-in** lets a signed-in Telegram
+device link the sender from **Settings → Devices → Link Desktop Device**.
+Enter the sender number first, then scan the QR from that account and tap
+**Check sign-in / refresh QR**. Two-step verification may follow.
+
+For a backup phone client, configure `ADS_BACKUP_TELEGRAM_API_ID` and
+`ADS_BACKUP_TELEGRAM_API_HASH` from a separate Telegram API application.
+The bot offers **Try backup client** during phone login. Keep those credentials
+available for any senders connected through that client. Telegram still controls
+delivery and rate limits for both clients.
+
 ## Authentication boundary
 
 The rental hub collects an owner control-bot token and sends it through the

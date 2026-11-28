@@ -131,6 +131,7 @@ export function openDb(path: string): Database.Database {
   if (!tenantColumns.some((column) => column.name === "controlBotFingerprint")) db.exec("ALTER TABLE tenants ADD COLUMN controlBotFingerprint TEXT");
   if (!tenantColumns.some((column) => column.name === "controlBotToken")) db.exec("ALTER TABLE tenants ADD COLUMN controlBotToken TEXT");
   const accountColumns = db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>;
+  if (!accountColumns.some((column) => column.name === "useBackupClient")) db.exec("ALTER TABLE accounts ADD COLUMN useBackupClient INTEGER NOT NULL DEFAULT 0");
   if (!accountColumns.some((column) => column.name === "sendAfter")) db.exec("ALTER TABLE accounts ADD COLUMN sendAfter TEXT");
   if (!accountColumns.some((column) => column.name === "displayName")) db.exec("ALTER TABLE accounts ADD COLUMN displayName TEXT");
   if (!accountColumns.some((column) => column.name === "username")) db.exec("ALTER TABLE accounts ADD COLUMN username TEXT");

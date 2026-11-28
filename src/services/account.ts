@@ -1,9 +1,9 @@
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { config } from "../config.js";
+import { backupClientAvailable, config } from "../config.js";
 import { now } from "../db.js";
 import { seal } from "../lib/crypto.js";
-import { createTelegramAdapter, hasTdlibSession, removeTdlibSession, type TelegramAdapter } from "../telegram.js";
+import { createTelegramAdapter, hasTdlibSession, removeTdlibSession, type TelegramAdapter, type CodeDelivery, type QrLogin } from "../telegram.js";
 import { remoteAdapterFor } from "./worker-pool.js";
 import { enforceTenantLimits, isTenantBlocked, limitFor, revokeOwnerAccounts } from "./limits.js";
 
@@ -30,10 +30,10 @@ export function forgetAdapter(tenantId: string, accountId?: string): void {
 
 /** Close loaded clients without logging out, preserving encrypted TDLib sessions. */
 export async function quiesceTenantAdapters(db: Database.Database, tenantId: string): Promise<void> {
-  const rows = db.prepare("SELECT accountId FROM accounts WHERE tenantId=?").all(tenantId) as Array<{ accountId: string }>;
-  const results = await Promise.allSettled(rows.map(async ({ accountId }) => {
+  const rows = db.prepare("SELECT accountId,useBackupClient FROM accounts WHERE tenantId=?").all(tenantId) as Array<{ accountId: string; useBackupClient: number }>;
+  const results = await Promise.allSettled(rows.map(async ({ accountId, useBackupClient }) => {
     const adapterKey = key(tenantId, accountId);
-    const adapter = adapters.get(adapterKey) ?? testAdapters.get(adapterKey) ?? remoteAdapterFor(accountId);
+    const adapter = adapters.get(adapterKey) ?? testAdapters.get(adapterKey) ?? remoteAdapterFor(accountId, Boolean(useBackupClient));
     adapters.delete(adapterKey);
     await adapter?.close();
   }));
@@ -69,11 +69,11 @@ export function adapterFor(db: Database.Database, tenantId: string, accountId: s
   const adapterKey = key(tenantId, accountId);
   const injected = testAdapters.get(adapterKey);
   if (injected) return injected;
-  const row = db.prepare("SELECT 1 FROM accounts WHERE tenantId = ? AND accountId = ?").get(tenantId, accountId);
+  const row = db.prepare("SELECT useBackupClient FROM accounts WHERE tenantId = ? AND accountId = ?").get(tenantId, accountId) as { useBackupClient: number } | undefined;
   if (!row) throw new Error("account not found");
   const cached = adapters.get(adapterKey);
   if (cached) return cached;
-  const adapter = remoteAdapterFor(accountId) ?? createTelegramAdapter(accountId);
+  const adapter = remoteAdapterFor(accountId, Boolean(row.useBackupClient)) ?? createTelegramAdapter(accountId, Boolean(row.useBackupClient));
   adapters.set(adapterKey, adapter);
   return adapter;
 }
@@ -99,30 +99,35 @@ export async function refreshAccountProfile(db: Database.Database, tenantId: str
     .run(result.displayName || null, result.username ?? null, result.userId, now(), tenantId, accountId);
 }
 
-export async function loginStart(db: Database.Database, tenantId: string, phone: string, requestedAccountId?: string): Promise<{ accountId: string; sent: true; deliveryHint?: string }> {
+export async function loginStart(db: Database.Database, tenantId: string, phone: string, requestedAccountId?: string, method: "phone" | "qr" = "phone", backup?: boolean): Promise<{ accountId: string; sent?: true; qr?: QrLogin; backupClient?: boolean } & CodeDelivery> {
   if (isTenantBlocked(db, tenantId)) throw new Error("user is blocked");
   if (!config.sessionEncryptionKey) throw new Error("SESSION_ENCRYPTION_KEY is required before login");
   const accountId = requestedAccountId ?? randomUUID();
-  const owned = db.prepare("SELECT tenantId, status, telegramUserId FROM accounts WHERE accountId = ?").get(accountId) as { tenantId: string; status: string; telegramUserId: number | null } | undefined;
+  const owned = db.prepare("SELECT tenantId, status, telegramUserId, useBackupClient FROM accounts WHERE accountId = ?").get(accountId) as { tenantId: string; status: string; telegramUserId: number | null; useBackupClient: number } | undefined;
   if (owned && owned.tenantId !== tenantId) throw new Error("account not found");
   if (owned?.telegramUserId === ownerId(db, tenantId)) throw new Error(ownerAccountError);
   if (owned?.status === "active" || owned?.status === "limit_paused") throw new Error("account is already connected");
+  if (!/^\+[1-9]\d{6,14}$/.test(phone)) throw new Error("PHONE_NUMBER_INVALID");
   if (Number((db.prepare("SELECT COUNT(*) AS n FROM accounts WHERE tenantId = ? AND accountId != ? AND (status = 'active' OR status = 'connecting')").get(tenantId, accountId) as { n: number }).n) >= limitFor(db, tenantId, "accounts")) throw new Error("account limit reached");
+  const useBackupClient = backup ?? Boolean(owned?.useBackupClient);
+  if (useBackupClient && !backupClientAvailable()) throw new Error("The backup Telegram client is unavailable.");
   if (owned?.status === "connecting") await cancelLogin(db, tenantId, accountId);
   else if (owned) {
-    const previous = adapters.get(key(tenantId, accountId)) ?? (hasTdlibSession(accountId) ? remoteAdapterFor(accountId) : null);
+    const previous = adapters.get(key(tenantId, accountId)) ?? (hasTdlibSession(accountId) ? remoteAdapterFor(accountId, Boolean(owned.useBackupClient)) : null);
     await previous?.logout();
     adapters.delete(key(tenantId, accountId));
   }
   const created = now();
-  db.prepare(`INSERT INTO accounts (accountId, tenantId, ownerId, status, sessionType, loginPhone, createdAt, updatedAt) SELECT ?, tenantId, ownerId, 'connecting', 'tdlib', ?, ?, ? FROM tenants WHERE tenantId = ?
-     ON CONFLICT(tenantId, accountId) DO UPDATE SET loginPhone=excluded.loginPhone, phoneCodeHash=NULL, session=NULL, sessionType='tdlib', status='connecting', updatedAt=excluded.updatedAt`).run(accountId, phone, created, created, tenantId);
+  db.prepare(`INSERT INTO accounts (accountId, tenantId, ownerId, status, sessionType, loginPhone, useBackupClient, createdAt, updatedAt) SELECT ?, tenantId, ownerId, 'connecting', 'tdlib', ?, ?, ?, ? FROM tenants WHERE tenantId = ?
+     ON CONFLICT(tenantId, accountId) DO UPDATE SET loginPhone=excluded.loginPhone, phoneCodeHash=NULL, session=NULL, sessionType='tdlib', useBackupClient=excluded.useBackupClient, status='connecting', updatedAt=excluded.updatedAt`).run(accountId, phone, Number(useBackupClient), created, created, tenantId);
   const adapter = adapterFor(db, tenantId, accountId);
   try {
-    const result = await adapter.sendCode(phone);
+    const qr = method === "qr" ? await adapter.startQr() : undefined;
+    const result = qr ? { phoneCodeHash: "tdlib:qr" } : await adapter.sendCode(phone);
     const saved = db.prepare("UPDATE accounts SET phoneCodeHash = ?, updatedAt = ? WHERE tenantId = ? AND accountId = ? AND status = 'connecting'").run(result.phoneCodeHash, now(), tenantId, accountId);
     if (!saved.changes) throw new Error("login was cancelled");
-    return { accountId, sent: true, deliveryHint: result.deliveryHint };
+    if (qr) return { accountId, qr, backupClient: useBackupClient };
+    return { accountId, sent: true, deliveryHint: result.deliveryHint, resendAt: result.resendAt, backupClient: useBackupClient };
   } catch (error) {
     db.prepare("UPDATE accounts SET status = 'logged_out', loginPhone = NULL, phoneCodeHash = NULL, updatedAt = ? WHERE tenantId = ? AND accountId = ? AND status = 'connecting'").run(now(), tenantId, accountId);
     await adapter.logout().catch(() => undefined);
@@ -132,10 +137,26 @@ export async function loginStart(db: Database.Database, tenantId: string, phone:
   }
 }
 
+function pendingLoginAdapter(db: Database.Database, tenantId: string, accountId: string, qr: boolean): TelegramAdapter {
+  const row = db.prepare("SELECT phoneCodeHash FROM accounts WHERE tenantId=? AND accountId=? AND status='connecting'")
+    .get(tenantId, accountId) as { phoneCodeHash: string | null } | undefined;
+  if (!row?.phoneCodeHash || (row.phoneCodeHash === "tdlib:qr") !== qr) throw new Error("Login code was not requested");
+  return adapterFor(db, tenantId, accountId);
+}
+
+export function resendLoginCode(db: Database.Database, tenantId: string, accountId: string): Promise<CodeDelivery> {
+  return pendingLoginAdapter(db, tenantId, accountId, false).resendCode();
+}
+
+export function qrLoginStatus(db: Database.Database, tenantId: string, accountId: string): Promise<QrLogin> {
+  return pendingLoginAdapter(db, tenantId, accountId, true).qrStatus();
+}
+
 export async function cancelLogin(db: Database.Database, tenantId: string, accountId: string): Promise<void> {
+  const row = db.prepare("SELECT useBackupClient FROM accounts WHERE tenantId=? AND accountId=? AND status='connecting'").get(tenantId, accountId) as { useBackupClient: number } | undefined;
   const changed = db.prepare("UPDATE accounts SET status = 'logged_out', loginPhone = NULL, phoneCodeHash = NULL, updatedAt = ? WHERE tenantId = ? AND accountId = ? AND status = 'connecting'").run(now(), tenantId, accountId);
   if (!changed.changes) return;
-  const adapter = adapters.get(key(tenantId, accountId)) ?? remoteAdapterFor(accountId);
+  const adapter = adapters.get(key(tenantId, accountId)) ?? remoteAdapterFor(accountId, Boolean(row?.useBackupClient));
   adapters.delete(key(tenantId, accountId));
   await adapter?.logout().catch(() => undefined);
   db.prepare("DELETE FROM accounts WHERE tenantId=? AND accountId=? AND phone IS NULL AND session IS NULL AND status='logged_out'").run(tenantId, accountId);
@@ -148,7 +169,10 @@ export async function loginComplete(db: Database.Database, tenantId: string, acc
   if (row?.status !== "connecting" || !row.phoneCodeHash) throw new Error("login code was not requested");
   if (row.loginPhone !== phone) throw new Error("phone number does not match this login");
   const adapter = adapterFor(db, tenantId, accountId);
-  const result = await adapter.signIn(phone, row.phoneCodeHash, code, password);
+  const result = await adapter.signIn(phone, row.phoneCodeHash, code, password).catch(async (error: unknown) => {
+    if (String(error).includes("QR_ACCOUNT_MISMATCH")) await cancelLogin(db, tenantId, accountId);
+    throw error;
+  });
   if (isTenantBlocked(db, tenantId)) {
     await adapter.close().catch(() => undefined);
     adapters.delete(key(tenantId, accountId));

@@ -12,6 +12,8 @@ export const config = {
   workerIdleMs: Number(process.env.ADS_WORKER_IDLE_MS ?? 300_000),
   telegramApiId: Number(process.env.TELEGRAM_API_ID ?? 0),
   telegramApiHash: process.env.TELEGRAM_API_HASH ?? "",
+  backupTelegramApiId: Number(process.env.ADS_BACKUP_TELEGRAM_API_ID ?? 0),
+  backupTelegramApiHash: process.env.ADS_BACKUP_TELEGRAM_API_HASH ?? "",
   sessionEncryptionKey: process.env.SESSION_ENCRYPTION_KEY ?? "",
   entryUrl: process.env.ADS_ENTRY_URL ?? null,
   botToken: process.env.BOT_TOKEN ?? "",
@@ -33,7 +35,13 @@ export const config = {
     : null,
 };
 
+export const backupClientAvailable = (): boolean =>
+  Number.isSafeInteger(config.backupTelegramApiId) && config.backupTelegramApiId > 0 &&
+  config.backupTelegramApiId !== config.telegramApiId && Boolean(config.backupTelegramApiHash);
+
 export function validateConfig(): void {
+  if ((process.env.ADS_BACKUP_TELEGRAM_API_ID || process.env.ADS_BACKUP_TELEGRAM_API_HASH) && !backupClientAvailable())
+    throw new Error("Configure a distinct ADS_BACKUP_TELEGRAM_API_ID and ADS_BACKUP_TELEGRAM_API_HASH together.");
   if (!Number.isSafeInteger(config.adminTelegramId) || config.adminTelegramId < 1) throw new Error("ADS_ADMIN_TELEGRAM_ID must be a Telegram user ID");
   if (!Number.isSafeInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error("PORT must be a valid port");
   if (!Number.isSafeInteger(config.schedulerIntervalMs) || config.schedulerIntervalMs < 1000) throw new Error("ADS_SCHEDULER_INTERVAL_MS must be at least 1000");

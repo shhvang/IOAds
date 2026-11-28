@@ -1,7 +1,7 @@
 import express, { Router, type Response } from "express";
 import type Database from "better-sqlite3";
 import { ownerAuth, standaloneAccessIssue, standaloneWorkspace, type OwnerRequest } from "./auth.js";
-import { accountStatus, accounts, cancelLogin, loginComplete, loginStart, logout, deleteAccount, restoreAccount, canRestoreAccount } from "./services/account.js";
+import { accountStatus, accounts, cancelLogin, loginComplete, loginStart, resendLoginCode, logout, deleteAccount, restoreAccount, canRestoreAccount } from "./services/account.js";
 import { syncGroups, setGroup, setGroupOverride } from "./services/groups.js";
 import { addTarget, campaignAudience, clearTargets, createCampaign, deleteCampaign, deleteTarget, detail, legacyPremiumSelectionIssue, listCampaigns, retryCampaignSenders, saveCampaignPost, selectAllTargets, setCampaignStatus, updateCampaign, updateTarget } from "./services/campaigns.js";
 import { config } from "./config.js";
@@ -96,6 +96,9 @@ export function createApiRouter(db: Database.Database): Router {
   router.get("/tenants/:tenantId/accounts", (req, res) => res.json({ data: accounts(db, req.params.tenantId) }));
   router.get("/tenants/:tenantId/account", (req, res) => res.json({ data: accountStatus(db, req.params.tenantId, typeof req.query.accountId === "string" ? req.query.accountId : undefined) }));
   router.post("/tenants/:tenantId/accounts/login", async (req: OwnerRequest, res) => { try { res.json(await loginStart(db, req.tenantId!, bodyText(req.body.phone, "phone"), req.body.accountId === undefined ? undefined : bodyText(req.body.accountId, "accountId"))); } catch (error) { failure(res, error); } });
+  router.post("/tenants/:tenantId/accounts/:accountId/resend", async (req: OwnerRequest, res) => {
+    try { res.json(await resendLoginCode(db, req.tenantId!, bodyText(req.params.accountId, "accountId"))); } catch (error) { failure(res, error); }
+  });
   router.post("/tenants/:tenantId/accounts/:accountId/code", async (req: OwnerRequest, res) => { try { await loginComplete(db, req.tenantId!, bodyText(req.params.accountId, "accountId"), bodyText(req.body.phone, "phone"), bodyText(req.body.code, "code"), req.body.password === undefined ? undefined : bodyText(req.body.password, "password")); res.status(204).end(); } catch (error) { failure(res, error); } });
   router.post("/tenants/:tenantId/accounts/:accountId/password", async (req: OwnerRequest, res) => { try { await loginComplete(db, req.tenantId!, bodyText(req.params.accountId, "accountId"), bodyText(req.body.phone, "phone"), bodyText(req.body.code, "code"), bodyText(req.body.password, "password")); res.status(204).end(); } catch (error) { failure(res, error); } });
   router.post("/tenants/:tenantId/accounts/:accountId/logout", async (req: OwnerRequest, res) => { try { await logout(db, req.tenantId!, bodyText(req.params.accountId, "accountId")); res.status(204).end(); } catch (error) { failure(res, error); } });

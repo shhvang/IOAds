@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0 - 2026-11-28
+
+### Added
+- Link a sender by Telegram QR in the private IOAds bot chat.
+- Offer another phone code when Telegram exposes a retry and its cooldown has passed.
+- Allow an explicitly selected backup phone client with separate Telegram API credentials.
+
+### Fixed
+- Surface Telegram phone-login errors promptly and verify the code prompt belongs to the requested number.
+
 ## 0.10.1 - 2026-11-28
 
 ### Fixed
