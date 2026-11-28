@@ -787,7 +787,8 @@ export function startAdsBot(db: Database.Database): void {
             return;
           }
           flows.set(ctx.from.id, { action: "code", accountId: result.accountId, phone, uiMessageId: progress });
-          await editRichAt(ctx, progress, `✅ <b>Code sent</b>\n\nTelegram sent a login code to <code>${escapeHtml(phone)}</code>. Check that account's Telegram app or SMS, then send the code here. This must be a different account from the one operating this bot.`, { parse_mode: "HTML", reply_markup: menu([[loginBack(ctx.from.id)]]) });
+          const hint = result.deliveryHint ?? "Check the sender account’s Telegram app or SMS.";
+          await editRichAt(ctx, progress, `<b>Enter the login code</b>\n\n${escapeHtml(hint)} The sender must be a different account from the one operating this bot.`, { parse_mode: "HTML", reply_markup: menu([[loginBack(ctx.from.id)]]) });
         } finally {
           clearInterval(action);
         }

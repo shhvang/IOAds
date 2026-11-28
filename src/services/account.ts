@@ -99,7 +99,7 @@ export async function refreshAccountProfile(db: Database.Database, tenantId: str
     .run(result.displayName || null, result.username ?? null, result.userId, now(), tenantId, accountId);
 }
 
-export async function loginStart(db: Database.Database, tenantId: string, phone: string, requestedAccountId?: string): Promise<{ accountId: string; sent: true }> {
+export async function loginStart(db: Database.Database, tenantId: string, phone: string, requestedAccountId?: string): Promise<{ accountId: string; sent: true; deliveryHint?: string }> {
   if (isTenantBlocked(db, tenantId)) throw new Error("user is blocked");
   if (!config.sessionEncryptionKey) throw new Error("SESSION_ENCRYPTION_KEY is required before login");
   const accountId = requestedAccountId ?? randomUUID();
@@ -122,7 +122,7 @@ export async function loginStart(db: Database.Database, tenantId: string, phone:
     const result = await adapter.sendCode(phone);
     const saved = db.prepare("UPDATE accounts SET phoneCodeHash = ?, updatedAt = ? WHERE tenantId = ? AND accountId = ? AND status = 'connecting'").run(result.phoneCodeHash, now(), tenantId, accountId);
     if (!saved.changes) throw new Error("login was cancelled");
-    return { accountId, sent: true };
+    return { accountId, sent: true, deliveryHint: result.deliveryHint };
   } catch (error) {
     db.prepare("UPDATE accounts SET status = 'logged_out', loginPhone = NULL, phoneCodeHash = NULL, updatedAt = ? WHERE tenantId = ? AND accountId = ? AND status = 'connecting'").run(now(), tenantId, accountId);
     await adapter.logout().catch(() => undefined);

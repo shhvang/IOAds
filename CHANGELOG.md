@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 - 2026-11-28
+
+### Fixed
+- Show where Telegram expects the sender to receive their login code in the bot and Mini App.
+
 ## 0.10.0 - 2026-11-28
 
 ### Added

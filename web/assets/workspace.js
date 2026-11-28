@@ -489,7 +489,7 @@ function loginPage(item) {
   const title = { phone: item ? "Reconnect account" : "Connect account", code: "Enter Telegram code", password: "Two-step verification" }[step];
   const field = step === "phone" ? `<label class="field">Phone number<input name="phone" type="tel" autocomplete="tel" value="${html(item?.phone || "")}" placeholder="+1 555 0100" required></label>
     <p class="hint">Use a separate Telegram account with its country code. Telegram sends a sign-in code to that account.</p>`
-    : step === "code" ? '<label class="field">Login code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]+" required></label><p class="hint">Enter the code Telegram sent to the account you’re connecting.</p>'
+    : step === "code" ? `<label class="field">Login code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]+" required></label><p class="hint">${html(login.deliveryHint || "Enter the code Telegram sent to the account you’re connecting.")}</p>`
     : '<label class="field">Telegram password<input name="password" type="password" autocomplete="current-password" required></label><p class="hint">This sender has two-step verification enabled.</p>';
   return (!login ? back("Accounts", item ? `account/${enc(item.accountId)}` : "accounts") : "") + heading(title) +
     `<form class="form-panel stack" data-form="login">${field}
@@ -664,7 +664,7 @@ async function submitLogin(values, id) {
     const phone = values.phone.replace(/[\s().-]/g, "");
     if (!/^\+[1-9]\d{6,14}$/.test(phone)) throw new Error("Include the country code, e.g. +15550100.");
     const result = await api("/accounts/login", "POST", { phone, ...(id ? { accountId: decodeURIComponent(id) } : {}) });
-    state.login = { accountId: result.accountId, phone, step: "code" };
+    state.login = { accountId: result.accountId, phone, step: "code", deliveryHint: result.deliveryHint };
     telegram?.enableClosingConfirmation?.();
     await render(true);
     return;

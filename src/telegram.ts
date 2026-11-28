@@ -17,7 +17,7 @@ export interface TelegramDialog {
 }
 
 export interface TelegramAdapter {
-  sendCode(phone: string): Promise<{ phoneCodeHash: string }>;
+  sendCode(phone: string): Promise<{ phoneCodeHash: string; deliveryHint?: string }>;
   signIn(phone: string, phoneCodeHash: string, code: string, password?: string): Promise<{ session: string; userId: number; displayName: string; username?: string | null }>;
   resumeSession(): Promise<{ userId: number; displayName: string; username?: string | null } | null>;
   profile(): Promise<{ userId: number; displayName: string; username?: string | null }>;
@@ -33,6 +33,22 @@ export interface TelegramAdapter {
 
 type AuthType = "phone" | "code" | "password";
 type TdChat = Td.chat;
+
+function loginDeliveryHint(type: Td.AuthenticationCodeType): string | undefined {
+  switch (type._) {
+    case "authenticationCodeTypeTelegramMessage": return "Check the verified Telegram service chat on a device signed in to the sender account.";
+    case "authenticationCodeTypeSms":
+    case "authenticationCodeTypeSmsWord":
+    case "authenticationCodeTypeSmsPhrase":
+    case "authenticationCodeTypeFirebaseAndroid":
+    case "authenticationCodeTypeFirebaseIos": return "Telegram selected SMS for this login. Check the messages on the sender’s phone.";
+    case "authenticationCodeTypeCall":
+    case "authenticationCodeTypeFlashCall":
+    case "authenticationCodeTypeMissedCall": return "Telegram selected a phone call for this login. Check the sender’s incoming calls.";
+    case "authenticationCodeTypeFragment": return "Telegram selected Fragment for this login. Check the login code on Fragment.";
+    default: return undefined;
+  }
+}
 
 const sessionDirectory = (accountId: string): string => join(config.dataDir, "tdlib", createHash("sha256").update(accountId).digest("hex"));
 export const hasTdlibSession = (accountId: string): boolean => existsSync(sessionDirectory(accountId)) && readdirSync(sessionDirectory(accountId)).some((file) => file !== "files");
@@ -159,6 +175,7 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
     else authInputs.set(type, value);
   };
   const waitAuth = (type: AuthType): Promise<string> => { authRequests[type] += 1; return ask(type); };
+  let deliveryHint: string | undefined;
   const waitForPhase = async (...phases: Array<AuthType | "ready" | "closed">): Promise<void> => {
     if (phases.includes(authPhase)) return;
     await new Promise<void>((resolve) => phaseWaiters.push({ phases, resolve }));
@@ -186,7 +203,10 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
       const state = update.authorization_state;
       if (["authorizationStateWaitPhoneNumber", "authorizationStateWaitCode", "authorizationStateWaitPassword", "authorizationStateClosed", "authorizationStateReady"].includes(state._)) firstAuthResolve();
       if (state._ === "authorizationStateWaitPhoneNumber") setPhase("phone");
-      if (state._ === "authorizationStateWaitCode") setPhase("code");
+      if (state._ === "authorizationStateWaitCode") {
+        deliveryHint = loginDeliveryHint(state.code_info.type);
+        setPhase("code");
+      }
       if (state._ === "authorizationStateWaitPassword") setPhase("password");
       if (state._ === "authorizationStateClosed") setPhase("closed");
       if (state._ === "authorizationStateReady") {
@@ -243,7 +263,7 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
       await waitForPhase("code", "closed");
       if (authError) throw authError;
        if (currentPhase() === "closed") throw new Error("Telegram closed the login session");
-      return { phoneCodeHash: "tdlib" };
+      return { phoneCodeHash: "tdlib", deliveryHint };
     },
     async signIn(_phone, _hash, code, password) {
       authError = null;
