@@ -155,7 +155,8 @@ export function startAdsBot(db: Database.Database): void {
   const phoneLoginButton = (accountId?: string): Button | undefined => {
     if (!miniApp) return;
     const url = new URL(miniApp);
-    url.hash = accountId ? `login/${encodeURIComponent(accountId)}` : "login";
+    url.searchParams.set("view", "login");
+    if (accountId) url.searchParams.set("account", accountId);
     return { text: "Use phone code", web_app: { url: url.toString() }, style: "primary" };
   };
   const home = (primary: Button | null, privateChat: boolean, admin = false) => menu([

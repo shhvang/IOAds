@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.2 - 2026-11-28
+
+### Fixed
+- Open the login screen from the bot even when Telegram replaces the URL fragment with Mini App launch parameters.
+- Clarify when Telegram directs the code to the sender account’s service chat and provides no fallback delivery method.
+
 ## 0.11.1 - 2026-11-28
 
 ### Fixed

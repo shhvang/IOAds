@@ -42,7 +42,7 @@ type TdChat = Td.chat;
 
 function loginDeliveryHint(type: Td.AuthenticationCodeType): string | undefined {
   switch (type._) {
-    case "authenticationCodeTypeTelegramMessage": return "Open the verified Telegram service chat while signed in to the sender account. Check there for the login code.";
+    case "authenticationCodeTypeTelegramMessage": return "Switch to the Telegram account you’re connecting and check its verified Telegram service chat for the code.";
     case "authenticationCodeTypeSms":
     case "authenticationCodeTypeSmsWord":
     case "authenticationCodeTypeSmsPhrase": return "Telegram selected SMS for this login. Check the messages on the sender’s phone.";
@@ -67,7 +67,12 @@ export function describeLoginCode(state: Td.AuthorizationState, now = Date.now()
   const { type, next_type: next, timeout } = state.code_info;
   const resendAt = next ? now + Math.max(0, timeout) * 1000 : undefined;
   const deliveryHint = loginDeliveryHint(type);
-  if (deliveryHint) return { deliveryHint, resendAt };
+  if (deliveryHint) return {
+    deliveryHint: type._ === "authenticationCodeTypeTelegramMessage" && !next
+      ? `${deliveryHint} Telegram did not offer SMS or another way to receive this code.`
+      : deliveryHint,
+    resendAt,
+  };
   return {
     codeUnavailable: true,
     deliveryHint: "Telegram selected an SMS method that requires its official mobile app. IOAds can’t send a code through that method.",

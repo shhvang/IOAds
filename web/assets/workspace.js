@@ -921,6 +921,15 @@ window.addEventListener("popstate", () => {
 
 async function boot() {
   try {
+    if (query.get("view") === "login") {
+      const url = new URL(location.href);
+      const sender = url.searchParams.get("account");
+      url.searchParams.delete("view");
+      url.searchParams.delete("account");
+      url.hash = sender ? `login/${enc(sender)}` : "login";
+      history.replaceState(null, "", url);
+      query.delete("view");
+    }
     if (!state.tenantId) {
       if (!telegram?.initData) {
         screen.innerHTML = heading("Open IOAds in Telegram") + empty("Open your workspace", "Use the Mini App button in your IOAds bot chat. If you rent IOAds, use the menu in your owner control bot.");
