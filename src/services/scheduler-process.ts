@@ -5,7 +5,7 @@ import type Database from "better-sqlite3";
 import { adapterFor } from "./account.js";
 
 type Request = { id: number; kind: "account"; tenantId?: string; accountId?: string;
-  method?: "sendMessage" | "copyMessage" | "sendInline"; args: unknown[] };
+  method?: "sendMessage" | "copyMessage" | "forwardMessage" | "sendInline"; args: unknown[] };
 
 let schedulerStatus = { running: false, failures: 0 };
 export const schedulerProcessStatus = (): { running: boolean; failures: number } => ({ ...schedulerStatus });

@@ -80,6 +80,21 @@ TDLib clients to reduce memory use. The control bot uses concurrent polling;
 using a webhook for that one bot would not change user account delivery, which
 uses TDLib connections rather than Bot API polling.
 
+Each Telegram sender has a shared delivery budget across campaigns, admin group
+broadcasts, and connected sessions for the same Telegram user ID. IOAds starts
+at most one delivery attempt per minute, 30 per rolling hour, and 120 per rolling
+24 hours per sender. After a successful post, that sender waits at least one
+hour before posting to the same group again. Longer campaign cooldowns still apply.
+Busy campaigns take turns and recurring runs coalesce while an earlier round
+is queued. Large campaigns can take multiple days to complete.
+
+An explicit group slow-mode wait pauses that group for the full wait. Sender
+flood waits pause the whole sender. Telegram spam restrictions and frozen or
+banned accounts put the sender on hold until an admin verifies the restriction
+has lifted and resumes delivery under **Admin → Accounts → Review delivery hold**.
+These safeguards persist across restarts. Use groups whose rules allow the ads.
+Telegram can restrict accounts based on reports and its own enforcement.
+
 ## Telegram admin
 
 The service operator uses the same Telegram bot as standalone users. Send

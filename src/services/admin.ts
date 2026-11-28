@@ -5,10 +5,11 @@ import { tierLimits } from "./plans.js";
 import { enforceTenantLimits } from "./limits.js";
 import { adapterFor, quiesceTenantAdapters } from "./account.js";
 import type { TelegramAdapter } from "../telegram.js";
+import { groupReady, recordSenderFailure, recordSenderSuccess, reserveSender, senderReady, telegramWaitSeconds } from "./delivery-safety.js";
 
 export type Audience = 1 | 2 | 3;
 export type BroadcastSource = { sourceChatId: string; sourceMessageId: number; archiveChatId: string | null; archiveMessageId: number | null; message: string | null; entities: string; contentKind: "text" | "copy" };
-type Job = { id: number; broadcastId: number; kind: "bot" | "userbot"; tenantId: string | null; accountId: string | null; chatId: string; attempts: number; sourceChatId: string; sourceMessageId: number; archiveChatId: string | null; archiveMessageId: number | null; message: string | null; entities: string; contentKind: string };
+type Job = { id: number; broadcastId: number; kind: "bot" | "userbot"; tenantId: string | null; accountId: string | null; chatId: string; telegramUserId: number | null; attempts: number; sourceChatId: string; sourceMessageId: number; archiveChatId: string | null; archiveMessageId: number | null; message: string | null; entities: string; contentKind: string };
 
 export function logAdmin(db: Database.Database, action: string, subject?: string, detail?: unknown): void {
   db.prepare("INSERT INTO adminActions(actorId,action,subject,detail,createdAt) VALUES(?,?,?,?,?)")
@@ -129,26 +130,26 @@ export function setAdminBroadcastStatus(db: Database.Database, id: number, actio
 
 function claim(db: Database.Database, kind: "bot" | "userbot"): Job | null {
   return db.transaction(() => {
-    const candidate = db.prepare(`SELECT q.id FROM adminBroadcastTargets q JOIN adminBroadcasts b ON b.id=q.broadcastId
+    const time = now();
+    const candidate = db.prepare(`SELECT q.id,a.telegramUserId FROM adminBroadcastTargets q JOIN adminBroadcasts b ON b.id=q.broadcastId
       LEFT JOIN accounts a ON a.accountId=q.accountId AND a.tenantId=q.tenantId
-      WHERE b.status='running' AND q.kind=? AND q.status IN ('pending','retry') AND (q.nextAttemptAt IS NULL OR q.nextAttemptAt<=?)
-      AND (q.kind='bot' OR ((a.sendAfter IS NULL OR a.sendAfter<=?) AND NOT EXISTS
-      (SELECT 1 FROM adminBroadcastTargets busy WHERE busy.accountId=q.accountId AND busy.status='claimed')
-      AND NOT EXISTS (SELECT 1 FROM deliveries busy WHERE busy.accountId=q.accountId AND busy.status='claimed')))
-      ORDER BY q.id LIMIT 1`).get(kind, now(), now()) as { id: number } | undefined;
+      WHERE b.status='running' AND q.kind=@kind AND q.status IN ('pending','retry') AND (q.nextAttemptAt IS NULL OR q.nextAttemptAt<=@time)
+      AND (q.kind='bot' OR (${senderReady} AND ${groupReady("q.chatId")}))
+      ORDER BY q.id LIMIT 1`).get({ kind, time }) as { id: number; telegramUserId: number | null } | undefined;
     if (!candidate) return null;
+    if (candidate.telegramUserId !== null) reserveSender(db, candidate.telegramUserId, time);
     db.prepare("UPDATE adminBroadcastTargets SET status='claimed',attempts=attempts+1,claimedAt=?,error=NULL WHERE id=?")
-      .run(now(), candidate.id);
-    return db.prepare(`SELECT q.*,b.sourceChatId,b.sourceMessageId,b.archiveChatId,b.archiveMessageId,b.message,b.entities,b.contentKind
-      FROM adminBroadcastTargets q JOIN adminBroadcasts b ON b.id=q.broadcastId WHERE q.id=?`).get(candidate.id) as Job;
-  })();
+      .run(time, candidate.id);
+    return db.prepare(`SELECT q.*,? AS telegramUserId,b.sourceChatId,b.sourceMessageId,b.archiveChatId,b.archiveMessageId,b.message,b.entities,b.contentKind
+      FROM adminBroadcastTargets q JOIN adminBroadcasts b ON b.id=q.broadcastId WHERE q.id=?`).get(candidate.telegramUserId, candidate.id) as Job;
+  }).immediate();
 }
 
 function retryDelay(error: unknown, attempts: number): number | null {
   const message = String(error);
   if (/bot was blocked|user is deactivated|chat not found|forbidden|not enough rights|can't access/i.test(message)) return null;
-  const flood = /FLOOD_(?:PREMIUM_)?WAIT[_ ](\d+)|retry.after[^0-9]*(\d+)|wait(?: of)?\s+(\d+)/i.exec(message);
-  if (flood) return Math.min(86400, Math.max(1, Number(flood[1] ?? flood[2] ?? flood[3])));
+  const wait = telegramWaitSeconds(error);
+  if (wait !== null) return wait;
   return attempts < 3 ? 30 * 2 ** (attempts - 1) : null;
 }
 
@@ -171,9 +172,9 @@ export async function runAdminBroadcastOnce(db: Database.Database, sendBot: (cha
       else {
         const valid = db.prepare(`SELECT 1 FROM accounts a JOIN tenants t ON t.tenantId=a.tenantId JOIN groups g ON g.tenantId=a.tenantId AND g.accountId=a.accountId AND g.chatId=?
           LEFT JOIN localUsers u ON u.tenantId=t.tenantId
-          WHERE a.tenantId=? AND a.accountId=? AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId IS NOT NULL AND a.telegramUserId!=t.ownerId
+          WHERE a.tenantId=? AND a.accountId=? AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId=? AND a.telegramUserId!=t.ownerId
           AND g.enabled=1 AND g.chatKind='group' AND t.state='active' AND t.runtime='service' AND COALESCE(t.suspendReason,'')!='blocked'
-          AND (u.forceJoined IS NULL OR u.forceJoined=1) AND (u.blocked IS NULL OR u.blocked=0)`).get(job.chatId, job.tenantId, job.accountId);
+          AND (u.forceJoined IS NULL OR u.forceJoined=1) AND (u.blocked IS NULL OR u.blocked=0)`).get(job.chatId, job.tenantId, job.accountId, job.telegramUserId);
         if (!valid) throw new Error("account or enabled group is no longer available");
         const adapter = getAdapter(job.tenantId!, job.accountId!);
         if (job.contentKind === "text") await adapter.sendMessage(job.chatId, job.message!, JSON.parse(job.entities));
@@ -181,8 +182,7 @@ export async function runAdminBroadcastOnce(db: Database.Database, sendBot: (cha
       }
       db.transaction(() => {
         db.prepare("UPDATE adminBroadcastTargets SET status='sent',sentAt=?,claimedAt=NULL WHERE id=? AND status='claimed'").run(now(), job.id);
-        if (job.kind === "userbot") db.prepare("UPDATE accounts SET sendAfter=? WHERE tenantId=? AND accountId=? AND (sendAfter IS NULL OR sendAfter<?)")
-          .run(new Date(Date.now() + 3_000).toISOString(), job.tenantId, job.accountId, new Date(Date.now() + 3_000).toISOString());
+        if (job.telegramUserId !== null) recordSenderSuccess(db, job.telegramUserId, job.chatId, now());
       })();
     } catch (error) {
       if (/user blocked or unavailable|account or enabled group is no longer available/i.test(String(error))) {
@@ -190,11 +190,13 @@ export async function runAdminBroadcastOnce(db: Database.Database, sendBot: (cha
           .run(String(error).slice(0, 500), job.id);
         return;
       }
-      const delay = retryDelay(error, job.attempts);
-      db.prepare("UPDATE adminBroadcastTargets SET status=?,nextAttemptAt=?,claimedAt=NULL,error=? WHERE id=? AND status='claimed'")
-        .run(delay === null ? "failed" : "retry", delay === null ? null : new Date(Date.now() + delay * 1000).toISOString(), String(error).slice(0, 500), job.id);
-      if (job.kind === "userbot" && delay !== null && /FLOOD|retry.after|wait(?: of)?\s+\d+/i.test(String(error)))
-        db.prepare("UPDATE accounts SET sendAfter=? WHERE tenantId=? AND accountId=?").run(new Date(Date.now() + delay * 1000).toISOString(), job.tenantId, job.accountId);
+      db.transaction(() => {
+        const safety = job.telegramUserId === null ? null : recordSenderFailure(db, job.telegramUserId, job.chatId, now(), error);
+        const delay = safety?.handled ? null : retryDelay(error, job.attempts);
+        const retryAt = safety?.retryAt ?? (delay === null ? null : new Date(Date.now() + delay * 1000).toISOString());
+        db.prepare("UPDATE adminBroadcastTargets SET status=?,nextAttemptAt=?,claimedAt=NULL,error=? WHERE id=? AND status='claimed'")
+          .run(retryAt ? "retry" : "failed", retryAt, String(error).slice(0, 500), job.id);
+      })();
     }
   }));
   db.prepare(`UPDATE adminBroadcasts SET status='completed',finishedAt=? WHERE status='running' AND NOT EXISTS

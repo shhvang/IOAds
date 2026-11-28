@@ -193,7 +193,10 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
   void authReady.catch(() => undefined);
   const sendWaiters = new Map<number, { resolve(): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   const sendResults = new Map<number, { error: Error | null; at: number }>();
-  const sendError = (code: number, message: string): Error => new Error(`Telegram ${code}: ${message}`);
+  const sendError = (error: Td.error, state: Td.MessageSendingState | undefined): Error => {
+    const wait = state?._ === "messageSendingStateFailed" && state.retry_after > 0 ? `; retry after ${state.retry_after}` : "";
+    return new Error(`Telegram ${error.code}: ${error.message}${wait}`);
+  };
   const finishSend = (temporaryId: number, error: Error | null): void => {
     const waiter = sendWaiters.get(temporaryId);
     if (waiter) {
@@ -204,7 +207,7 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
     if (sendResults.size > 1000) for (const [id, result] of sendResults) if (Date.now() - result.at > 60_000) sendResults.delete(id);
   };
   const confirmed = async (message: Td.message): Promise<void> => {
-    if (message.sending_state?._ === "messageSendingStateFailed") throw sendError(message.sending_state.error.code, message.sending_state.error.message);
+    if (message.sending_state?._ === "messageSendingStateFailed") throw sendError(message.sending_state.error, message.sending_state);
     if (message.sending_state?._ !== "messageSendingStatePending") return;
     const result = sendResults.get(message.id);
     if (result) {
@@ -248,7 +251,7 @@ export function createTelegramAdapter(accountId: string, useBackupClient = false
   td.on("update", (update) => {
     if (update._ === "updateUser" && update.user.id === userId) userPremium = update.user.is_premium;
     if (update._ === "updateMessageSendSucceeded") finishSend(update.old_message_id, null);
-    if (update._ === "updateMessageSendFailed") finishSend(update.old_message_id, sendError(update.error.code, update.error.message));
+    if (update._ === "updateMessageSendFailed") finishSend(update.old_message_id, sendError(update.error, update.message.sending_state));
     if (update._ === "updateAuthorizationState") {
       const state = update.authorization_state;
       if (state._ !== "authorizationStateWaitTdlibParameters") firstAuthResolve();

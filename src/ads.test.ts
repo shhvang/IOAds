@@ -12,7 +12,7 @@ import { createCampaign, addTarget, clearTargets, saveCampaignPost, selectAllTar
 import { describeLoginCode, FakeTelegramAdapter, standardEmojiCopy, withStandardEmoji } from "./telegram.js";
 import type * as Td from "tdlib-types";
 import { setAdapterForTest, loginStart, loginComplete, qrLoginStatus, resendLoginCode, cancelLogin, deleteAccount, canRestoreAccount, restoreAccount, logout } from "./services/account.js";
-import { runSchedulerOnce } from "./services/scheduler.js";
+import { runSchedulerOnce as runPacedScheduler } from "./services/scheduler.js";
 import { ownerAuth } from "./auth.js";
 import { createApiRouter } from "./api.js";
 import { bearerToken, secretMatches } from "./rental/contract.js";
@@ -28,6 +28,12 @@ import { seal } from "./lib/crypto.js";
 import { getTdlibInfo } from "prebuilt-tdlib";
 import express from "express";
 import type { AddressInfo } from "node:net";
+
+// The content and scheduling flows below fast-forward through the shared delivery pacing.
+const runSchedulerOnce: typeof runPacedScheduler = (db, getAdapter) => {
+  db.exec("DELETE FROM senderDeliveryState; DELETE FROM senderGroupPacing; DELETE FROM senderDeliveryAttempts;");
+  return runPacedScheduler(db, getAdapter);
+};
 
 const db = openDb(":memory:");
 assert.equal(richHtml("<unsafe>&", [[button("Select all", "alltargets:1:0", "success")]]), "<p>&lt;unsafe&gt;&amp;</p><tg-button-row><tg-button type=\"callback_data\" data=\"alltargets:1:0\" style=\"success\">Select all</tg-button></tg-button-row>");

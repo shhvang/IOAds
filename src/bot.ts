@@ -361,7 +361,8 @@ export function startAdsBot(db: Database.Database): void {
     else rows.push([button("Remove this entry", `confirmdelete:${accountId}`, "danger", "trash")]);
     rows.push([back("accounts", "Back to accounts")]);
     const title = accountLabel(account);
-    const detail = !account.phone ? "The login was not completed. You can remove this attempt." : account.status === "limit_paused" ? "Your plan currently has fewer account slots. The saved session is preserved and will resume if a slot becomes available." : account.status === "logged_out" ? "This account is disconnected. Restore its saved session if available, or reconnect with a new login code. Existing campaigns will keep using this account." : "This account can post to its selected groups.";
+    const hold = db.prepare("SELECT 1 FROM senderDeliveryState WHERE telegramUserId=? AND holdReason IS NOT NULL").get(account.telegramUserId);
+    const detail = !account.phone ? "The login was not completed. You can remove this attempt." : account.status === "limit_paused" ? "Your plan currently has fewer account slots. The saved session is preserved and will resume if a slot becomes available." : account.status === "logged_out" ? "This account is disconnected. Restore its saved session if available, or reconnect with a new login code. Existing campaigns will keep using this account." : hold ? "Delivery is paused because Telegram restricted this account. Your campaigns stay queued while the restriction is reviewed." : "This account can post to its selected groups.";
     await editRich(ctx, `<h2>${escapeHtml(title)}</h2><p><b>Status:</b> ${account.phone ? accountState(account.status) : "Incomplete login"}<br/><b>Campaigns:</b> ${linkedCampaigns}</p><p>${detail}</p>`, { parse_mode: "HTML", reply_markup: menu(rows) });
   };
   bot.callbackQuery(/^account:(.+)$/, async (ctx) => { await ctx.answerCallbackQuery(); await showAccount(ctx, ctx.match[1]!); });

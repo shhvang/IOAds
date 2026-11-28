@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.4 - 2026-11-28
+
+### Changed
+- Pace each Telegram sender across campaigns and admin group broadcasts, and share that budget across sessions for the same Telegram account.
+- Keep large fanouts queued, rotate between eligible campaigns, respect Telegram waits, and pause delivery when Telegram restricts a sender.
+
 ## 0.11.3 - 2026-11-28
 
 ### Fixed

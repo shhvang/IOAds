@@ -96,7 +96,7 @@ const botSends: string[] = [];
 const adapters = new Map([["ads:10", new FakeTelegramAdapter()], ["ads:20", new FakeTelegramAdapter()]]);
 for (let i = 0; i < 5; i += 1) {
   await runAdminBroadcastOnce(db, async (chatId) => { botSends.push(chatId); }, (tenantId) => adapters.get(tenantId)!, 8);
-  db.prepare("UPDATE accounts SET sendAfter=NULL").run();
+  db.exec("DELETE FROM senderDeliveryState; DELETE FROM senderGroupPacing; DELETE FROM senderDeliveryAttempts;");
 }
 assert.deepEqual(botSends.sort(), ["10", "20"]);
 assert.deepEqual(adapters.get("ads:10")!.sent.map((item) => item.chatId).sort(), ["-100", "-101"]);
@@ -136,7 +136,7 @@ const mediaAdapter = new FakeTelegramAdapter();
 mediaAdapter.copyMessage = async (chatId, sourceChatId, messageId) => { copied.push([chatId, sourceChatId, messageId]); };
 for (let i = 0; i < 5; i += 1) {
   await runAdminBroadcastOnce(db, async (chatId, sourceChatId, messageId) => { botCopied.push([chatId, sourceChatId, messageId]); }, () => mediaAdapter, 8);
-  db.prepare("UPDATE accounts SET sendAfter=NULL").run();
+  db.exec("DELETE FROM senderDeliveryState; DELETE FROM senderGroupPacing; DELETE FROM senderDeliveryAttempts;");
 }
 assert.deepEqual(copied.sort((a, b) => a[0].localeCompare(b[0])), [["-100", "-999", 77], ["-101", "-999", 77]]);
 assert.deepEqual(botCopied.sort((a, b) => a[0].localeCompare(b[0])), [["10", "-999", 77], ["20", "-999", 77]]);

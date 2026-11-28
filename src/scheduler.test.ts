@@ -3,10 +3,16 @@ import { openDb, now } from "./db.js";
 import { config } from "./config.js";
 import { FakeTelegramAdapter } from "./telegram.js";
 import { addTarget as addCampaignTarget, campaignAudience, createCampaign, saveCampaignPost, setCampaignStatus, updateCampaign } from "./services/campaigns.js";
-import { runSchedulerOnce } from "./services/scheduler.js";
+import { runSchedulerOnce as runPacedScheduler } from "./services/scheduler.js";
 import { tierLimits } from "./services/plans.js";
 import { enforceTenantLimits } from "./services/limits.js";
 import { inlineResults } from "./inline.js";
+
+// The content and scheduling flows below fast-forward through the shared delivery pacing.
+const runSchedulerOnce: typeof runPacedScheduler = (db, getAdapter) => {
+  db.exec("DELETE FROM senderDeliveryState; DELETE FROM senderGroupPacing; DELETE FROM senderDeliveryAttempts;");
+  return runPacedScheduler(db, getAdapter);
+};
 
 config.deliveryConcurrency = 16;
 const db = openDb(":memory:");
@@ -31,7 +37,7 @@ assert.equal(new Set(adapter.sent.map((item) => item.chatId)).size, 35);
 assert.equal((db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status='sent'").get() as { n: number }).n, 35);
 db.prepare("UPDATE campaigns SET accountCooldownSeconds=3600,nextRunAt='2000-01-01T00:00:00.000Z' WHERE id=?").run(created.id);
 assert.equal(await runSchedulerOnce(db, () => adapter), 1);
-assert.equal(await runSchedulerOnce(db, () => adapter), 0);
+assert.equal(await runPacedScheduler(db, () => adapter), 0);
 assert.equal((db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE campaignId=? AND status='pending'").get(created.id) as { n: number }).n, 34);
 
 db.prepare("INSERT INTO accounts (accountId,tenantId,ownerId,telegramUserId,session,status,createdAt,updatedAt) VALUES ('flaky','large',1,3,'fake','active',?,?)")
@@ -57,7 +63,6 @@ assert.equal((db.prepare("SELECT status FROM deliveries WHERE campaignId=?").get
 db.prepare("UPDATE campaigns SET status='paused' WHERE id=?").run(created.id);
 db.prepare("INSERT INTO groups (tenantId,accountId,chatId,title,enabled,chatKind,createdAt,updatedAt) VALUES ('large','sender','-999','Shared',1,'group',?,?)").run(time, time);
 const shared = createCampaign(db, "large", { name: "per account", message: "same campaign", senderAccountId: "sender", intervalSeconds: 300 }) as { id: number };
-db.prepare("UPDATE accounts SET sendAfter=NULL WHERE tenantId='large' AND accountId='sender'").run();
 await addCampaignTarget(db, "large", shared.id, "-999", "sender");
 await addCampaignTarget(db, "large", shared.id, "-999", "flaky");
 await addCampaignTarget(db, "large", shared.id, "-1000", "sender");

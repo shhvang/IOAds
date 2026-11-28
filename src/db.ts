@@ -27,6 +27,22 @@ CREATE TABLE IF NOT EXISTS accounts (
   FOREIGN KEY (tenantId) REFERENCES tenants(tenantId) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS accounts_tenant ON accounts(tenantId);
+CREATE INDEX IF NOT EXISTS accounts_telegram_user ON accounts(telegramUserId);
+CREATE TABLE IF NOT EXISTS senderDeliveryState (
+  telegramUserId INTEGER PRIMARY KEY, sendAfter TEXT NOT NULL, holdReason TEXT
+);
+CREATE TABLE IF NOT EXISTS senderDeliveryAttempts (
+  telegramUserId INTEGER NOT NULL, attemptedAt TEXT NOT NULL, PRIMARY KEY (telegramUserId, attemptedAt)
+);
+CREATE TABLE IF NOT EXISTS senderGroupPacing (
+  telegramUserId INTEGER NOT NULL, chatId TEXT NOT NULL, sendAfter TEXT NOT NULL,
+  PRIMARY KEY (telegramUserId, chatId)
+);
+CREATE TABLE IF NOT EXISTS senderCampaignPacing (
+  campaignId INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  accountId TEXT NOT NULL REFERENCES accounts(accountId) ON DELETE CASCADE,
+  lastAttemptAt TEXT NOT NULL, PRIMARY KEY (campaignId, accountId)
+);
 CREATE TABLE IF NOT EXISTS groups (
   tenantId TEXT NOT NULL, accountId TEXT NOT NULL, chatId TEXT NOT NULL, title TEXT NOT NULL, username TEXT,
   enabled INTEGER NOT NULL DEFAULT 0, chatKind TEXT NOT NULL DEFAULT 'unknown', messageOverride TEXT, lastSentAt TEXT,

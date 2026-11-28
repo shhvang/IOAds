@@ -179,7 +179,7 @@ export function registerAdminBot(bot: Bot, db: Database.Database, onUserBlocked?
     return render(ctx, `<h2>Accounts</h2><p>${total} accounts. Login, limit, and rate limit state are shown per account.</p>`, buttons);
   }
 
-  async function showAccount(ctx: Context, rowId: number): Promise<unknown> {
+  async function showAccount(ctx: Context, rowId: number, confirmResume = false): Promise<unknown> {
     let a = db.prepare("SELECT a.tenantId,a.accountId,a.displayName,a.username,a.telegramUserId,a.phone,a.status,a.sendAfter,a.updatedAt,t.rowid AS tenantRow FROM accounts a JOIN tenants t ON t.tenantId=a.tenantId WHERE a.rowid=?")
       .get(rowId) as { tenantId: string; accountId: string; displayName: string | null; username: string | null; telegramUserId: number | null; phone: string | null; status: string; sendAfter: string | null; updatedAt: string; tenantRow: number } | undefined;
     if (!a) return accounts(ctx);
@@ -192,7 +192,20 @@ export function registerAdminBot(bot: Bot, db: Database.Database, onUserBlocked?
     if (!a) return accounts(ctx);
     const groups = n(db, "SELECT COUNT(*) AS n FROM groups WHERE tenantId=? AND accountId=? AND enabled=1 AND chatKind='group'", a.tenantId, a.accountId);
     const failed = n(db, "SELECT COUNT(*) AS n FROM deliveries WHERE tenantId=? AND accountId=? AND status IN ('failed','retry')", a.tenantId, a.accountId);
-    return render(ctx, `<h2>${e(a.displayName || a.phone || "Telegram account")}</h2><p>Username: ${a.username ? `@${e(a.username)}` : "none"}<br/>Telegram ID: ${a.telegramUserId ?? "unknown"}<br/>Status: ${e(a.status)}<br/>Enabled groups: ${groups}<br/>Failed / retrying deliveries: ${failed}<br/>Rate limit ends: ${e(date(a.sendAfter))}<br/>Updated: ${e(date(a.updatedAt))}</p>`, [...(a.telegramUserId ? [[{ text: "Open userbot in Telegram", url: telegramProfileLink(a.username, a.telegramUserId, a.phone) }]] : []), [button("Groups", `a:ag:${rowId}:0`), button("Failures", `a:af:${rowId}:0`)], [button("Tenant", `a:t:${a.tenantRow}`)], [back("a:accounts:0", "Back to accounts")]]);
+    const pacing = db.prepare("SELECT sendAfter,holdReason FROM senderDeliveryState WHERE telegramUserId=?")
+      .get(a.telegramUserId) as { sendAfter: string; holdReason: string | null } | undefined;
+    const sendAfter = [a.sendAfter, pacing?.sendAfter].filter((time): time is string => Boolean(time)).sort().at(-1);
+    const rows: Button[][] = [];
+    if (a.telegramUserId) rows.push([{ text: "Open userbot in Telegram", url: telegramProfileLink(a.username, a.telegramUserId, a.phone) }]);
+    if (pacing?.holdReason) rows.push([confirmResume
+      ? button("Confirm resume", `a:aresume:${rowId}:${Date.parse(pacing.sendAfter)}`, "danger")
+      : button("Review delivery hold", `a:ahold:${rowId}`)]);
+    rows.push([button("Groups", `a:ag:${rowId}:0`), button("Failures", `a:af:${rowId}:0`)], [button("Tenant", `a:t:${a.tenantRow}`)], [back("a:accounts:0", "Back to accounts")]);
+    const delivery = pacing?.holdReason
+      ? `Delivery paused: ${e(short(pacing.holdReason, 250))}`
+      : sendAfter && sendAfter > now() ? `Delivery waits until ${e(date(sendAfter))}` : "Delivery available";
+    const prompt = confirmResume && pacing?.holdReason ? "<p>Confirm only after verifying in Telegram that the account restriction has been lifted.</p>" : "";
+    return render(ctx, `<h2>${e(a.displayName || a.phone || "Telegram account")}</h2><p>Username: ${a.username ? `@${e(a.username)}` : "none"}<br/>Telegram ID: ${a.telegramUserId ?? "unknown"}<br/>Status: ${e(a.status)}<br/>Enabled groups: ${groups}<br/>Failed / retrying deliveries: ${failed}<br/>${delivery}<br/>Updated: ${e(date(a.updatedAt))}</p>${prompt}`, rows);
   }
 
   async function groups(ctx: Context, requested = 0, tenantRow?: number, accountRow?: number): Promise<unknown> {
@@ -437,6 +450,19 @@ export function registerAdminBot(bot: Bot, db: Database.Database, onUserBlocked?
     if ((m = data.match(/^a:accounts:(\d+)$/))) return accounts(ctx, Number(m[1]));
     if ((m = data.match(/^a:ta:(\d+):(\d+)$/))) return accounts(ctx, Number(m[2]), Number(m[1]));
     if ((m = data.match(/^a:acc:(\d+)$/))) return showAccount(ctx, Number(m[1]));
+    if ((m = data.match(/^a:ahold:(\d+)$/))) return showAccount(ctx, Number(m[1]), true);
+    if ((m = data.match(/^a:aresume:(\d+):(\d+)$/))) {
+      const rowId = Number(m[1]);
+      const expectedSendAfter = new Date(Number(m[2])).toISOString();
+      db.transaction(() => {
+        const account = db.prepare("SELECT tenantId,telegramUserId FROM accounts WHERE rowid=?").get(rowId) as { tenantId: string; telegramUserId: number } | undefined;
+        if (!account) return;
+        const cleared = db.prepare("UPDATE senderDeliveryState SET holdReason=NULL WHERE telegramUserId=? AND sendAfter=? AND holdReason IS NOT NULL")
+          .run(account.telegramUserId, expectedSendAfter);
+        if (cleared.changes) logAdmin(db, "sender_delivery_resumed", account.tenantId, { telegramUserId: account.telegramUserId });
+      }).immediate();
+      return showAccount(ctx, rowId);
+    }
     if ((m = data.match(/^a:tg:(\d+):(\d+)$/))) return groups(ctx, Number(m[2]), Number(m[1]));
     if ((m = data.match(/^a:ag:(\d+):(\d+)$/))) return groups(ctx, Number(m[2]), undefined, Number(m[1]));
     if ((m = data.match(/^a:g:(\d+)$/))) return showGroup(ctx, Number(m[1]));
