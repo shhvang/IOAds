@@ -25,6 +25,7 @@ export interface TelegramAdapter {
   canPost(chatId: string): Promise<boolean>;
   sendMessage(chatId: string, message: string, entities?: Array<Record<string, unknown>>): Promise<void>;
   copyMessage(chatId: string, sourceChatId: string, messageId: number, requiresPremium?: boolean): Promise<void>;
+  forwardMessage(chatId: string, sourceChatId: string, messageId: number): Promise<void>;
   sendInline(chatId: string, query: string): Promise<void>;
   logout(): Promise<void>;
   close(): Promise<void>;
@@ -41,6 +42,15 @@ function chatId(value: string): number {
   const id = Number(value);
   if (!Number.isSafeInteger(id)) throw new Error("invalid chat id");
   return id;
+}
+
+async function archiveMessage(current: Client, sourceChat: string, messageId: number) {
+  const sourceId = sourceChat.startsWith("@")
+    ? (await current.invoke({ _: "searchPublicChat", username: sourceChat.slice(1) })).id
+    : chatId(sourceChat);
+  const tdMessageId = messageId * 1_048_576;
+  if (!Number.isSafeInteger(tdMessageId) || tdMessageId <= 0) throw new Error("invalid archive message id");
+  return { sourceId, tdMessageId };
 }
 
 function tdEntities(entities: Array<Record<string, unknown>>): Td.textEntity[] {
@@ -317,11 +327,7 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
     },
     async copyMessage(target, sourceChat, messageId, requiresPremium) {
       const current = await ready();
-      const sourceId = sourceChat.startsWith("@")
-        ? (await current.invoke({ _: "searchPublicChat", username: sourceChat.slice(1) })).id
-        : chatId(sourceChat);
-      const tdMessageId = messageId * 1_048_576;
-      if (!Number.isSafeInteger(tdMessageId)) throw new Error("invalid archive message id");
+      const { sourceId, tdMessageId } = await archiveMessage(current, sourceChat, messageId);
       if (requiresPremium && !userPremium) {
         const source = await current.invoke({ _: "getMessage", chat_id: sourceId, message_id: tdMessageId }).catch((error: unknown) => {
           if (/\b(?:chat|message) (?:is )?not found\b/i.test(String(error)))
@@ -337,6 +343,19 @@ export function createTelegramAdapter(accountId: string): TelegramAdapter {
       const copied = await current.invoke({ _: "forwardMessages", chat_id: chatId(target), from_chat_id: sourceId, message_ids: [tdMessageId], send_copy: true, remove_caption: false });
       if (!copied.messages[0]) throw new Error("Telegram could not copy this message");
       await confirmed(copied.messages[0]);
+    },
+    async forwardMessage(target, sourceChat, messageId) {
+      const current = await ready();
+      const { sourceId, tdMessageId } = await archiveMessage(current, sourceChat, messageId);
+      const source = await current.invoke({ _: "getMessage", chat_id: sourceId, message_id: tdMessageId }).catch((error: unknown) => {
+        if (/\b(?:chat|message) (?:is )?not found\b|CHANNEL_PRIVATE/i.test(String(error)))
+          throw new Error("Sender cannot read the archived forward. Check archive access or reimport the post.", { cause: error });
+        throw error;
+      });
+      if (!source.forward_info) throw new Error("The archived post has no forward attribution. Reimport the forwarded message.");
+      const forwarded = await current.invoke({ _: "forwardMessages", chat_id: chatId(target), from_chat_id: sourceId, message_ids: [tdMessageId], send_copy: false, remove_caption: false });
+      if (!forwarded.messages[0]) throw new Error("Telegram could not forward this archived post. Check forwarding permissions and destination access.");
+      await confirmed(forwarded.messages[0]);
     },
     async sendInline(target, query) {
       const current = await ready();
@@ -398,6 +417,7 @@ export class FakeTelegramAdapter implements TelegramAdapter {
   async canPost(_chatId: string): Promise<boolean> { return true; }
   async sendMessage(chatId: string, message: string, _entities?: Array<Record<string, unknown>>): Promise<void> { this.sent.push({ chatId, message }); }
   async copyMessage(chatId: string, _sourceChatId: string, _messageId: number): Promise<void> { this.sent.push({ chatId, message: "[copied message]" }); }
+  async forwardMessage(chatId: string, _sourceChatId: string, _messageId: number): Promise<void> { this.sent.push({ chatId, message: "[forwarded message]" }); }
   async sendInline(chatId: string, query: string): Promise<void> { this.inlineSent.push({ chatId, query }); }
   async logout(): Promise<void> {}
   async close(): Promise<void> {}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { openDb, now } from "./db.js";
 import { config } from "./config.js";
 import { FakeTelegramAdapter } from "./telegram.js";
-import { addTarget as addCampaignTarget, campaignAudience, createCampaign, saveCampaignPost, setCampaignStatus } from "./services/campaigns.js";
+import { addTarget as addCampaignTarget, campaignAudience, createCampaign, saveCampaignPost, setCampaignStatus, updateCampaign } from "./services/campaigns.js";
 import { runSchedulerOnce } from "./services/scheduler.js";
 import { tierLimits } from "./services/plans.js";
 import { enforceTenantLimits } from "./services/limits.js";
@@ -133,6 +133,47 @@ planDb.prepare("UPDATE campaigns SET contentKind='rich',richContent='{}',sourceC
 enforceTenantLimits(planDb, "ads:42");
 assert.equal((planDb.prepare("SELECT status FROM campaigns WHERE id=?").get(planCampaign.id) as { status: string }).status, "paused");
 assert.throws(() => setCampaignStatus(planDb, "ads:42", planCampaign.id, "scheduled"), /archive copy/);
+
+const setForwardOrigin = (enabled: boolean) => updateCampaign(planDb, "ads:42", planCampaign.id, { keepForwardOrigin: enabled });
+assert.throws(() => setForwardOrigin(true), /Forward the original/);
+const forwardedPost = {
+  name: "Forwarded post", message: "Forwarded post", messageEntities: "[]", sourceChatId: "-1001234567890",
+  sourceMessageId: 10, forwardMessageId: 11, richMessage: null, richContent: null,
+  inlineOptions: "{}", contentKind: "text" as const, inlineMode: 0,
+};
+saveCampaignPost(planDb, "ads:42", forwardedPost, "plan-sender", planCampaign.id);
+setCampaignStatus(planDb, "ads:42", planCampaign.id, "scheduled");
+assert.equal(await runSchedulerOnce(planDb, () => planAdapter), 1);
+assert.equal(planAdapter.sent.at(-1)?.message, "[copied message]");
+setForwardOrigin(true);
+let forwardArgs: [string, string, number] | undefined;
+planAdapter.forwardMessage = async (...args) => { forwardArgs = args; };
+const nextPlanRound = (date: string) => planDb.prepare("UPDATE campaigns SET nextRunAt=? WHERE id=?").run(date, planCampaign.id);
+nextPlanRound("2000-02-01T00:00:00.000Z");
+assert.equal(await runSchedulerOnce(planDb, () => planAdapter), 1);
+assert.deepEqual(forwardArgs, ["-4242", forwardedPost.sourceChatId, forwardedPost.forwardMessageId]);
+planAdapter.forwardMessage = async () => { throw new Error("Chat to forward messages from not found"); };
+const sentBeforeFailure = planAdapter.sent.length;
+nextPlanRound("2000-02-02T00:00:00.000Z");
+assert.equal(await runSchedulerOnce(planDb, () => planAdapter), 0);
+assert.equal(planAdapter.sent.length, sentBeforeFailure);
+assert.equal((planDb.prepare("SELECT status FROM deliveries ORDER BY id DESC LIMIT 1").get() as { status: string }).status, "failed");
+planDb.prepare("UPDATE groups SET messageOverride='Group override' WHERE tenantId='ads:42'").run();
+nextPlanRound("2000-02-03T00:00:00.000Z");
+assert.equal(await runSchedulerOnce(planDb, () => planAdapter), 1);
+assert.equal(planAdapter.sent.at(-1)?.message, "Group override");
+planDb.prepare("UPDATE tenants SET tierCode='free',limits=? WHERE tenantId='ads:42'").run(JSON.stringify(tierLimits("free")));
+enforceTenantLimits(planDb, "ads:42");
+assert.equal((planDb.prepare("SELECT status FROM campaigns WHERE id=?").get(planCampaign.id) as { status: string }).status, "paused");
+assert.throws(() => setCampaignStatus(planDb, "ads:42", planCampaign.id, "scheduled"), /requires Pro or Business/);
+setForwardOrigin(false);
+assert.throws(() => setForwardOrigin(true), /requires Pro or Business/);
+planDb.prepare("UPDATE tenants SET tierCode='pro',limits=? WHERE tenantId='ads:42'").run(JSON.stringify(tierLimits("pro")));
+setForwardOrigin(true);
+updateCampaign(planDb, "ads:42", planCampaign.id, { message: "Plain replacement" });
+assert.deepEqual(planDb.prepare("SELECT keepForwardOrigin,forwardMessageId,sourceMessageId FROM campaigns WHERE id=?").get(planCampaign.id),
+  { keepForwardOrigin: 0, forwardMessageId: null, sourceMessageId: null });
+
 const rentalDb = openDb(":memory:");
 rentalDb.prepare("INSERT INTO tenants (tenantId,productId,ownerId,state,tierCode,runtime,version,trial,limits,config,updatedAt,appliedAt) VALUES ('rental-free','ads',80,'active','free','service',1,0,?,'{}',?,?)")
   .run(JSON.stringify(tierLimits("free")), time, time);

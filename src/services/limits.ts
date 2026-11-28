@@ -69,7 +69,8 @@ export function enforceTenantLimits(db: Database.Database, tenantId: string): vo
     db.prepare(`UPDATE campaigns SET status = 'paused', updatedAt = datetime('now') WHERE tenantId = ? AND status IN ('draft', 'scheduled', 'paused') AND id NOT IN
       (SELECT id FROM campaigns WHERE tenantId = ? AND status!='cancelled' ORDER BY id LIMIT ?)`).run(tenantId, tenantId, limits.campaigns);
     if (tenant.productId === "ads-standalone" || tenant.tierCode === "free") {
-      const scheduled = db.prepare("SELECT id,message,contentKind,richContent,richMessage,sourceChatId,sourceMessageId,inlineOptions FROM campaigns WHERE tenantId=? AND status='scheduled'").all(tenantId) as Array<{ id: number; message: string; contentKind: string; richContent: string | null; richMessage: string | null; sourceChatId: string | null; sourceMessageId: number | null; inlineOptions: string | null }>;
+      const scheduled = db.prepare("SELECT id,message,contentKind,richContent,richMessage,sourceChatId,sourceMessageId,inlineOptions,forwardMessageId,keepForwardOrigin FROM campaigns WHERE tenantId=? AND status='scheduled'")
+        .all(tenantId) as Array<Parameters<typeof standalonePostingIssue>[1] & { id: number }>;
       for (const row of scheduled) {
         const issue = standalonePostingIssue(tenant.tierCode, row, config.botUsername);
         if (!issue) continue;

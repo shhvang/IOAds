@@ -10,7 +10,8 @@ import { senderHoldApplies } from "./campaigns.js";
 const LEASE_MS = 120_000;
 type Delivery = { id: number; tenantId: string; campaignId: number; accountId: string; chatId: string; attempts: number;
   postRevision: number; message: string; messageEntities: string; messageOverride: string | null; sourceChatId: string | null;
-  sourceMessageId: number | null; inlineMode: number; contentKind: string; richContent: string | null; richMessage: string | null;
+  sourceMessageId: number | null; forwardMessageId: number | null; keepForwardOrigin: number;
+  inlineMode: number; contentKind: string; richContent: string | null; richMessage: string | null;
   inlineOptions: string | null; tierCode: string; productId: string; groupCooldownSeconds: number;
   accountCooldownSeconds: number; lastSentAt: string | null };
 
@@ -72,7 +73,7 @@ function claimDelivery(db: Database.Database): Delivery | "deferred" | null {
     }
     console.log(`[claimer] claimed delivery ${candidate.id} (campaign ${candidate.campaignId})`);
     db.prepare("UPDATE deliveries SET status='claimed',attempts=attempts+1,claimedAt=?,error=NULL WHERE id=?").run(time, candidate.id);
-    return db.prepare("SELECT d.id,d.tenantId,d.campaignId,d.accountId,d.chatId,d.attempts,c.postRevision,c.message,c.messageEntities,c.sourceChatId,c.sourceMessageId,c.inlineMode,c.contentKind,c.richContent,c.richMessage,c.inlineOptions,c.groupCooldownSeconds,c.accountCooldownSeconds,g.messageOverride,g.lastSentAt,t.tierCode,t.productId FROM deliveries d JOIN campaigns c ON c.id=d.campaignId JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId JOIN tenants t ON t.tenantId=d.tenantId WHERE d.id=?")
+    return db.prepare("SELECT d.id,d.tenantId,d.campaignId,d.accountId,d.chatId,d.attempts,c.postRevision,c.message,c.messageEntities,c.sourceChatId,c.sourceMessageId,c.forwardMessageId,c.keepForwardOrigin,c.inlineMode,c.contentKind,c.richContent,c.richMessage,c.inlineOptions,c.groupCooldownSeconds,c.accountCooldownSeconds,g.messageOverride,g.lastSentAt,t.tierCode,t.productId FROM deliveries d JOIN campaigns c ON c.id=d.campaignId JOIN groups g ON g.tenantId=d.tenantId AND g.accountId=d.accountId AND g.chatId=d.chatId JOIN tenants t ON t.tenantId=d.tenantId WHERE d.id=?")
       .get(candidate.id) as Delivery;
   })();
 }
@@ -103,14 +104,17 @@ async function deliver(db: Database.Database, d: Delivery, getAdapter: (tenantId
       db.prepare("UPDATE deliveries SET status='skipped',error='sender account unavailable',claimedAt=NULL WHERE id=? AND status='claimed'").run(d.id);
       return false;
     }
-    const message = tierRank(d.tierCode) >= 1 && d.messageOverride ? d.messageOverride : d.message;
+    const override = tierRank(d.tierCode) >= 1 ? d.messageOverride : null;
     const entities = JSON.parse(d.messageEntities || "[]") as Array<Record<string, unknown>>;
     const hasCustomEmoji = entities.some((entity) => entity.type === "custom_emoji");
-    if (d.productId === "ads-standalone" && !(d.messageOverride && tierRank(d.tierCode) >= 1)) {
+    if (!override && (d.productId === "ads-standalone" || d.keepForwardOrigin)) {
       const issue = standalonePostingIssue(d.tierCode, d, config.botUsername);
       if (issue) throw new Error(issue);
     }
-    if (d.messageOverride && tierRank(d.tierCode) >= 1) await getAdapter(d.tenantId, d.accountId).sendMessage(d.chatId, message, []);
+    if (override) await getAdapter(d.tenantId, d.accountId).sendMessage(d.chatId, override, []);
+    else if (d.keepForwardOrigin && d.sourceChatId && d.forwardMessageId) {
+      await getAdapter(d.tenantId, d.accountId).forwardMessage(d.chatId, d.sourceChatId, d.forwardMessageId);
+    }
     else if (d.productId === "ads-standalone" || d.tierCode === "free" ? tierRank(d.tierCode) === 0 : !!d.inlineMode) {
       if (!config.botUsername) throw new Error("Inline delivery needs ADS_BOT_USERNAME.");
       await getAdapter(d.tenantId, d.accountId).sendInline(d.chatId, `campaign:${d.campaignId}`);
@@ -121,10 +125,10 @@ async function deliver(db: Database.Database, d: Delivery, getAdapter: (tenantId
         await adapter.copyMessage(d.chatId, d.sourceChatId, d.sourceMessageId, hasCustomEmoji);
       } catch (error) {
         if (d.contentKind !== "text" || !/Chat to forward messages from not found/i.test(String(error))) throw error;
-        await adapter.sendMessage(d.chatId, message, entities);
+        await adapter.sendMessage(d.chatId, d.message, entities);
       }
     }
-    else if (d.contentKind === "text" || (d.contentKind === "legacy" && d.message !== "[Telegram media or rich message]")) await getAdapter(d.tenantId, d.accountId).sendMessage(d.chatId, message, entities);
+    else if (d.contentKind === "text" || (d.contentKind === "legacy" && d.message !== "[Telegram media or rich message]")) await getAdapter(d.tenantId, d.accountId).sendMessage(d.chatId, d.message, entities);
     else throw new Error("Campaign content has no reusable inline result or archive copy");
     const time = now();
     db.transaction(() => {

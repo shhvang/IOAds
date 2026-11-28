@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0 - 2026-11-28
+
+### Added
+- Pro and Business campaigns can keep Telegram's “Forwarded from” attribution on forwarded posts imported through the IOAds bot.
+
 ## 0.9.0 - 2026-11-27
 
 ### Changed

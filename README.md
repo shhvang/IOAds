@@ -48,6 +48,10 @@ keeps its group selections, and shows the reason and recovery action.
 Set `ADS_ARCHIVE_CHAT` to a private chat accessible to the connected accounts
 when paid campaigns use media, rich posts, or original buttons and previews.
 The bot archives incoming posts there and connected accounts copy from it.
+For a post forwarded to the IOAds bot, Pro and Business campaigns can select
+**Keep “Forwarded from”** in the campaign review or Mini App. Each sender
+forwards the archived post with its original attribution and needs access to
+the archive. Group-specific message overrides still use their own text.
 Albums are refused because Telegram delivers their items separately. The
 archive must be separate from every campaign target. Without an archive,
 Free posts that cannot be sent inline are refused at creation. Paid posts that

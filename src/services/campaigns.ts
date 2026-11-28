@@ -4,7 +4,7 @@ import { config } from "../config.js";
 import { adapterFor, requireAccount } from "./account.js";
 import { writeAudit } from "./audit.js";
 import { limitFor } from "./limits.js";
-import { standalonePostingIssue } from "./plans.js";
+import { forwardPostingIssue, standalonePostingIssue } from "./plans.js";
 
 const text = (value: unknown, field: string, max: number): string => {
   if (typeof value !== "string" || !value.trim() || value.length > max) throw new Error(`${field} must be 1-${max} characters`);
@@ -24,7 +24,7 @@ export function listCampaigns(db: Database.Database, tenantId: string): unknown[
 
 // Shared by campaign readiness and delivery planning. An eligible paid group
 // override uses its own plain text, independent of the campaign post.
-export const senderHoldApplies = `((t.tierCode NOT IN ('pro','business') OR COALESCE(g.messageOverride,'')='')
+export const senderHoldApplies = `(c.keepForwardOrigin=0 AND (t.tierCode NOT IN ('pro','business') OR COALESCE(g.messageOverride,'')='')
   AND CASE WHEN t.productId='ads-standalone' OR t.tierCode='free' THEN t.tierCode IN ('pro','business') ELSE c.inlineMode=0 END
   AND EXISTS (SELECT 1 FROM campaignSenderHolds h WHERE h.campaignId=c.id AND h.accountId=ct.accountId))`;
 
@@ -61,17 +61,35 @@ export function createCampaign(db: Database.Database, tenantId: string, input: {
 }
 
 export function updateCampaign(db: Database.Database, tenantId: string, id: number, input: Record<string, unknown>): unknown {
-  const current = campaign(db, tenantId, id) as { senderAccountId: string } | undefined;
+  const current = campaign(db, tenantId, id) as { keepForwardOrigin: number; sourceChatId: string | null; forwardMessageId: number | null } | undefined;
   if (!current) throw new Error("campaign not found");
   const checks: Record<string, () => unknown> = { name: () => text(input.name, "name", 120), message: () => text(input.message, "message", 4096), senderAccountId: () => sender(db, tenantId, input.senderAccountId), intervalSeconds: () => integer(input.intervalSeconds, "intervalSeconds", 300, 3600), dailyLimit: () => integer(input.dailyLimit, "dailyLimit", 0, 1_000_000), accountCooldownSeconds: () => integer(input.accountCooldownSeconds, "accountCooldownSeconds", 0, 31_536_000), groupCooldownSeconds: () => integer(input.groupCooldownSeconds, "groupCooldownSeconds", 0, 31_536_000) };
   const updates = Object.keys(checks).filter((field) => input[field] !== undefined);
   if (input.senderAccountId !== undefined) sender(db, tenantId, input.senderAccountId);
   for (const field of updates) input[field] = checks[field]!();
-  if (updates.length) db.transaction(() => {
-    const contentChanged = updates.includes("message");
-    const revision = contentChanged ? "postRevision=postRevision+1," : "";
-    db.prepare(`UPDATE campaigns SET ${updates.map((field) => `${field} = @${field}`).join(", ")}, ${revision} updatedAt = @updatedAt WHERE tenantId = @tenantId AND id = @id`).run({ ...input, updatedAt: now(), tenantId, id });
-    if (contentChanged) db.prepare("DELETE FROM campaignSenderHolds WHERE tenantId=? AND campaignId=?").run(tenantId, id);
+  const contentChanged = updates.includes("message");
+  const setters = updates.map((field) => `${field} = @${field}`);
+  let keepForwardOrigin = current.keepForwardOrigin;
+  if (input.keepForwardOrigin !== undefined) {
+    if (typeof input.keepForwardOrigin !== "boolean") throw new Error("keepForwardOrigin must be boolean");
+    if (input.keepForwardOrigin) {
+      if (contentChanged) throw new Error("Send a forwarded Telegram post to keep its attribution.");
+      const tenant = db.prepare("SELECT tierCode FROM tenants WHERE tenantId=?").get(tenantId) as { tierCode: string };
+      const issue = forwardPostingIssue(tenant.tierCode, current);
+      if (issue) throw new Error(issue);
+    }
+    keepForwardOrigin = Number(input.keepForwardOrigin);
+  }
+  if (contentChanged) {
+    keepForwardOrigin = 0;
+    setters.push("messageEntities='[]'", "sourceChatId=NULL", "sourceMessageId=NULL", "forwardMessageId=NULL",
+      "richMessage=NULL", "richContent=NULL", "inlineOptions='{}'", "contentKind='text'");
+  }
+  const postingChanged = contentChanged || current.keepForwardOrigin !== keepForwardOrigin;
+  if (postingChanged) setters.push("keepForwardOrigin=@keepForwardOrigin", "postRevision=postRevision+1");
+  if (setters.length) db.transaction(() => {
+    db.prepare(`UPDATE campaigns SET ${setters.join(", ")}, updatedAt = @updatedAt WHERE tenantId = @tenantId AND id = @id`).run({ ...input, keepForwardOrigin, updatedAt: now(), tenantId, id });
+    if (postingChanged) db.prepare("DELETE FROM campaignSenderHolds WHERE tenantId=? AND campaignId=?").run(tenantId, id);
   })();
   writeAudit(db, tenantId, "campaign_updated", { id });
   return campaign(db, tenantId, id);
@@ -82,6 +100,7 @@ export type CampaignPost = {
   messageEntities: string;
   sourceChatId: string | null;
   sourceMessageId: number | null;
+  forwardMessageId?: number | null;
   richMessage: string | null;
   richContent: string | null;
   inlineOptions: string;
@@ -102,8 +121,11 @@ export function saveCampaignPost(db: Database.Database, tenantId: string, post: 
     }
     const name = text(post.name, "name", 120);
     const message = text(post.message, "message", 4096);
-    db.prepare(`UPDATE campaigns SET name=?,message=?,messageEntities=?,sourceChatId=?,sourceMessageId=?,richMessage=?,richContent=?,inlineOptions=?,contentKind=?,inlineMode=?,postRevision=postRevision+1,updatedAt=? WHERE tenantId=? AND id=?`)
-      .run(name, message, post.messageEntities, post.sourceChatId, post.sourceMessageId, post.richMessage, post.richContent, post.inlineOptions, post.contentKind, post.inlineMode, now(), tenantId, id);
+    db.prepare(`UPDATE campaigns SET name=?,message=?,messageEntities=?,sourceChatId=?,sourceMessageId=?,forwardMessageId=?,
+      keepForwardOrigin=CASE WHEN ? IS NULL THEN 0 ELSE keepForwardOrigin END,
+      richMessage=?,richContent=?,inlineOptions=?,contentKind=?,inlineMode=?,postRevision=postRevision+1,updatedAt=? WHERE tenantId=? AND id=?`)
+      .run(name, message, post.messageEntities, post.sourceChatId, post.sourceMessageId, post.forwardMessageId ?? null, post.forwardMessageId ?? null,
+        post.richMessage, post.richContent, post.inlineOptions, post.contentKind, post.inlineMode, now(), tenantId, id);
     db.prepare("DELETE FROM campaignSenderHolds WHERE tenantId=? AND campaignId=?").run(tenantId, id);
     if (campaignId !== undefined) writeAudit(db, tenantId, "campaign_content_updated", { id });
     return id;
@@ -111,11 +133,11 @@ export function saveCampaignPost(db: Database.Database, tenantId: string, post: 
 }
 export function deleteCampaign(db: Database.Database, tenantId: string, id: number): void { db.prepare("DELETE FROM campaigns WHERE tenantId = ? AND id = ?").run(tenantId, id); writeAudit(db, tenantId, "campaign_deleted", { id }); }
 export function setCampaignStatus(db: Database.Database, tenantId: string, id: number, status: "scheduled" | "paused" | "cancelled"): void {
-  const current = campaign(db, tenantId, id) as { senderAccountId: string; status: string; message: string; contentKind: string; richContent: string | null; richMessage: string | null; sourceChatId: string | null; sourceMessageId: number | null; inlineOptions: string | null } | undefined;
+  const current = campaign(db, tenantId, id) as (Parameters<typeof standalonePostingIssue>[1] & { status: string }) | undefined;
   if (!current) throw new Error("campaign not found");
   if (status === "scheduled") {
     const tenant = db.prepare("SELECT productId,tierCode FROM tenants WHERE tenantId=?").get(tenantId) as { productId: string; tierCode: string };
-    if (tenant.productId === "ads-standalone" || tenant.tierCode === "free") {
+    if (current.keepForwardOrigin || tenant.productId === "ads-standalone" || tenant.tierCode === "free") {
       const issue = standalonePostingIssue(tenant.tierCode, current, config.botUsername);
       if (issue) throw new Error(issue);
     }

@@ -173,6 +173,8 @@ export function openDb(path: string): Database.Database {
   if (!campaignColumns.some((column) => column.name === "inlineMode")) db.exec("ALTER TABLE campaigns ADD COLUMN inlineMode INTEGER NOT NULL DEFAULT 0");
   if (!campaignColumns.some((column) => column.name === "sourceChatId")) db.exec("ALTER TABLE campaigns ADD COLUMN sourceChatId TEXT");
   if (!campaignColumns.some((column) => column.name === "sourceMessageId")) db.exec("ALTER TABLE campaigns ADD COLUMN sourceMessageId INTEGER");
+  if (!campaignColumns.some((column) => column.name === "forwardMessageId")) db.exec("ALTER TABLE campaigns ADD COLUMN forwardMessageId INTEGER");
+  if (!campaignColumns.some((column) => column.name === "keepForwardOrigin")) db.exec("ALTER TABLE campaigns ADD COLUMN keepForwardOrigin INTEGER NOT NULL DEFAULT 0");
   if (!campaignColumns.some((column) => column.name === "richMessage")) db.exec("ALTER TABLE campaigns ADD COLUMN richMessage TEXT");
   if (!campaignColumns.some((column) => column.name === "richContent")) db.exec("ALTER TABLE campaigns ADD COLUMN richContent TEXT");
   if (!campaignColumns.some((column) => column.name === "inlineOptions")) db.exec("ALTER TABLE campaigns ADD COLUMN inlineOptions TEXT");

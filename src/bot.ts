@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { config } from "./config.js";
 import { now } from "./db.js";
 import { accounts, canRestoreAccount, cancelLogin, deleteAccount, loginComplete, loginStart, logout, refreshAccountProfile, restoreAccount } from "./services/account.js";
-import { addTarget, campaignAudience, clearTargets, deleteCampaign, legacyPremiumSelectionIssue, listCampaigns, retryCampaignSenders, saveCampaignPost, selectAllTargets, setCampaignStatus, updateTarget } from "./services/campaigns.js";
+import { addTarget, campaignAudience, clearTargets, deleteCampaign, legacyPremiumSelectionIssue, listCampaigns, retryCampaignSenders, saveCampaignPost, selectAllTargets, setCampaignStatus, updateCampaign, updateTarget } from "./services/campaigns.js";
 import { syncGroups, setGroup } from "./services/groups.js";
 import { PLAN_PRICES, standaloneInlineMode, standalonePostingIssue, tierLimits } from "./services/plans.js";
 import { enforceTenantLimits } from "./services/limits.js";
@@ -423,7 +423,8 @@ export function startAdsBot(db: Database.Database): void {
     const tid = tenantId(ctx.from!.id);
     const tier = (db.prepare("SELECT tierCode FROM localUsers WHERE tenantId=?").get(tid) as { tierCode: string }).tierCode;
     const mode = standaloneInlineMode(tier);
-    const post = db.prepare("SELECT message,contentKind,richContent,richMessage,sourceChatId,sourceMessageId,inlineOptions FROM campaigns WHERE tenantId=? AND id=?").get(tid, id) as { message: string; contentKind: string; richContent: string | null; richMessage: string | null; sourceChatId: string | null; sourceMessageId: number | null; inlineOptions: string | null };
+    const post = db.prepare("SELECT message,contentKind,richContent,richMessage,sourceChatId,sourceMessageId,inlineOptions,forwardMessageId,keepForwardOrigin FROM campaigns WHERE tenantId=? AND id=?")
+      .get(tid, id) as Parameters<typeof standalonePostingIssue>[1];
     const postingIssue = standalonePostingIssue(tier, post, config.botUsername);
     const audience = campaignAudience(db, tid, id);
     const targets = audience.reduce((count, sender) => count + sender.ready, 0);
@@ -441,6 +442,9 @@ export function startAdsBot(db: Database.Database): void {
       [button("Edit post", `editcontent:${id}`), button(`Choose groups · ${selected}`, `campaignaccounts:${id}`)],
       [button(`Timer · ${campaign.intervalSeconds / 60} min`, `campaigntiming:${id}`)],
     ];
+    if (post.keepForwardOrigin || (post.forwardMessageId && !mode)) {
+      rows.push([button(post.keepForwardOrigin ? "Remove “Forwarded from”" : "Keep “Forwarded from”", `campaignforward:${id}:${post.keepForwardOrigin ? 0 : 1}`)]);
+    }
     if (premium.length) rows.push([button("Retry blocked senders", `retrysenders:${id}`, "link", "refresh")]);
     if (action === "pause" || (targets && !postingIssue)) rows.push([button(action === "pause" ? "Pause campaign" : campaign.status === "paused" ? "Resume campaign" : "Start campaign", `setcampaign:${id}:${action}`, action === "pause" ? "danger" : "success")]);
     if (campaign.status !== "cancelled") rows.push([button("Cancel campaign", `confirmcancel:${id}`, "link")]);
@@ -448,13 +452,20 @@ export function startAdsBot(db: Database.Database): void {
     rows.push([back("campaigns", "Back to campaigns")]);
     const keyboard = menu(rows);
     const status = campaign.status === "scheduled" && !targets ? "Scheduled · no ready groups" : campaign.status === "cancelled" ? "Stopped" : campaign.status;
-    const content = `<h2>${escapeHtml(campaign.name)}</h2><p><b>Status:</b> ${status}<br/><b>Groups:</b> ${targets} ready · ${selected} selected<br/><b>Frequency:</b> every ${campaign.intervalSeconds / 60} minutes<br/><b>Posting:</b> ${mode ? "Inline" : "Direct"}</p>${campaignNote ? `<p>${escapeHtml(campaignNote)}</p>` : ""}`;
+    const content = `<h2>${escapeHtml(campaign.name)}</h2><p><b>Status:</b> ${status}<br/><b>Groups:</b> ${targets} ready · ${selected} selected<br/><b>Frequency:</b> every ${campaign.intervalSeconds / 60} minutes<br/><b>Posting:</b> ${post.keepForwardOrigin ? "Forwarded with attribution" : mode ? "Inline" : "Direct"}</p>${campaignNote ? `<p>${escapeHtml(campaignNote)}</p>` : ""}`;
     if (flow) await flowRich(ctx, flow, content, { parse_mode: "HTML", reply_markup: keyboard });
     else await editRich(ctx, content, { parse_mode: "HTML", reply_markup: keyboard });
   };
   bot.callbackQuery(/^campaign:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     await showCampaign(ctx, Number(ctx.match[1]));
+  });
+  bot.callbackQuery(/^campaignforward:(\d+):([01])$/, async (ctx) => {
+    const id = Number(ctx.match[1]);
+    try { updateCampaign(db, tenantId(ctx.from.id), id, { keepForwardOrigin: ctx.match[2] === "1" }); }
+    catch (error) { return ctx.answerCallbackQuery({ text: (error as Error).message, show_alert: true }); }
+    await ctx.answerCallbackQuery();
+    await showCampaign(ctx, id);
   });
   bot.callbackQuery(/^retrysenders:(\d+)$/, async (ctx) => {
     const id = Number(ctx.match[1]);
@@ -864,7 +875,8 @@ export function startAdsBot(db: Database.Database): void {
         throw new Error("This post contains buttons tied to another bot. Use URL or copy buttons instead.");
       const message = msg.text ?? msg.caption ?? (msg.rich_message ? "[Telegram rich message]" : "[Telegram media]");
       const tid = tenantId(ctx.from.id);
-      const old = flow.campaignId === undefined ? undefined : db.prepare("SELECT name FROM campaigns WHERE tenantId=? AND id=?").get(tid, flow.campaignId) as { name: string } | undefined;
+      const old = flow.campaignId === undefined ? undefined : db.prepare("SELECT name,keepForwardOrigin FROM campaigns WHERE tenantId=? AND id=?")
+        .get(tid, flow.campaignId) as { name: string; keepForwardOrigin: number } | undefined;
       if (flow.campaignId !== undefined && !old) throw new Error("Campaign not found.");
       const richContent = msg.rich_message ? reusableRichMessage(msg.rich_message) : null;
       const inlineMedia = cachedInlineMedia(msg);
@@ -878,17 +890,27 @@ export function startAdsBot(db: Database.Database): void {
       if (config.archiveChat && config.archiveChat.replace(/^@/, "").toLowerCase() === config.forceJoinChat.replace(/^@/, "").toLowerCase())
         throw new Error("ADS_ARCHIVE_CHAT must be separate from the public group.");
       const archived = config.archiveChat ? await ctx.api.copyMessage(config.archiveChat, msg.chat.id, msg.message_id) : null;
+      let forwardMessageId: number | null = null;
+      if (msg.forward_origin && archived && !msg.has_protected_content) {
+        const forwarded = await ctx.api.forwardMessage(config.archiveChat, msg.chat.id, msg.message_id).catch(() => null);
+        if (forwarded?.forward_origin && !forwarded.has_protected_content) forwardMessageId = forwarded.message_id;
+      }
+      if (old?.keepForwardOrigin && msg.forward_origin && !forwardMessageId)
+        throw new Error("Telegram couldn’t save the forward attribution. Try forwarding the replacement again.");
       const entities = msg.entities ?? msg.caption_entities ?? [];
       const inlineOptions = { link_preview_options: msg.link_preview_options, reply_markup: msg.reply_markup, has_media_spoiler: msg.has_media_spoiler };
       savedCampaignId = saveCampaignPost(db, tid, {
         name: old?.name ?? message.slice(0, 50), message, messageEntities: JSON.stringify(entities),
-        sourceChatId: archived ? config.archiveChat : null, sourceMessageId: archived?.message_id ?? null,
+        sourceChatId: archived ? config.archiveChat : null, sourceMessageId: archived?.message_id ?? null, forwardMessageId,
         richMessage: inlineMedia ? JSON.stringify(inlineMedia) : null,
         richContent: richContent ? JSON.stringify(richContent) : null,
         inlineOptions: JSON.stringify(inlineOptions), contentKind: richContent ? "rich" : msg.text ? "text" : "media",
         inlineMode: useInline ? 1 : 0,
       }, flow.accountId!, flow.campaignId);
       flows.delete(ctx.from.id);
+      if (msg.forward_origin && !useInline && !forwardMessageId) {
+        await ctx.reply("The post was saved as a copy. Telegram couldn’t save a forward with its attribution.").catch(() => undefined);
+      }
       if (miniApp && flow.returnToMiniApp && ctx.chat.type === "private") {
         const url = new URL(miniApp);
         url.hash = flow.campaignId === undefined ? `targeting/${savedCampaignId}` : `campaign/${savedCampaignId}`;

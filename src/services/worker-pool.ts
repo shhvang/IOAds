@@ -104,6 +104,7 @@ export function remoteAdapterFor(accountId: string): TelegramAdapter | null {
     canPost: (chatId: string) => call(accountId, "canPost", [chatId]),
     sendMessage: (chatId: string, message: string, entities?: Array<Record<string, unknown>>) => call(accountId, "sendMessage", [chatId, message, entities]),
     copyMessage: (chatId: string, sourceChatId: string, messageId: number, requiresPremium?: boolean) => call(accountId, "copyMessage", [chatId, sourceChatId, messageId, requiresPremium]),
+    forwardMessage: (chatId: string, sourceChatId: string, messageId: number) => call(accountId, "forwardMessage", [chatId, sourceChatId, messageId]),
     sendInline: (chatId: string, query: string) => call(accountId, "sendInline", [chatId, query]),
     logout: () => call(accountId, "logout", []),
     close: () => call(accountId, "close", []),

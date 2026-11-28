@@ -22,7 +22,7 @@ async function handle(request: Request): Promise<void> {
     entry.active += 1;
     const current = entry;
     const invoke = () => (current.adapter[request.method] as (...args: unknown[]) => Promise<unknown>)(...request.args);
-    const isSend = request.method === "sendMessage" || request.method === "copyMessage" || request.method === "sendInline";
+    const isSend = request.method === "sendMessage" || request.method === "copyMessage" || request.method === "forwardMessage" || request.method === "sendInline";
     const value = isSend ? await (current.sendTail = current.sendTail.then(invoke, invoke)) : await invoke();
     process.send?.({ id: request.id, ok: true, value });
   } catch (error) {

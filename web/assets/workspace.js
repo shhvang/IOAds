@@ -317,6 +317,10 @@ function campaignDetail(item, review) {
   const action = item.status === "paused" ? "Resume" : item.status === "cancelled" ? "Restart" : "Start campaign";
   const premiumNames = audience.premium.map((sender) => accountName(account(sender.accountId))).join(", ");
   const hostedPost = item.contentKind === "media" || item.contentKind === "rich";
+  const forwardOption = item.keepForwardOrigin || (item.forwardMessageId && paidPlan())
+    ? button(item.keepForwardOrigin ? "Remove “Forwarded from”" : "Keep “Forwarded from”", {
+      action: "forward-origin", value: item.keepForwardOrigin ? "off" : "on",
+    }) : "";
   const launch = running ? button("Pause", { action: "pause" })
     : audience.ready > 0 && !issue && usable ? button(action, { action: "schedule", style: "primary", value: action })
     : !audience.selected ? button("Choose groups", { to: targetRoute, style: "primary" }) : "";
@@ -339,6 +343,7 @@ function campaignDetail(item, review) {
       </section>
       <div class="campaign-post">
         ${preview(item.message, hostedPost ? "Text preview of the saved Telegram post." : "")}
+        ${forwardOption}
         ${button("Edit post", { to: `edit/${item.id}`, glyph: "edit" })}
       </div>
     </div>
@@ -852,6 +857,9 @@ document.addEventListener("click", (event) => {
       case "retry-senders":
         await api(`${campaign}/retry-senders`, "POST");
         return updated("Senders are ready to try on the next scheduled round.");
+      case "forward-origin":
+        await api(campaign, "PATCH", { keepForwardOrigin: value === "on" });
+        return updated(value === "on" ? "Forward attribution enabled." : "Forward attribution removed.");
       case "cancel-login":
         await api(`${accountPath(state.login.accountId)}/cancel-login`, "POST");
         state.login = null;

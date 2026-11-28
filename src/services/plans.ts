@@ -3,10 +3,18 @@ export const PLAN_PRICES: Record<"free" | "pro" | "business", number> = { free: 
 export const tierRank = (tier: string): number => PLAN_RANKS[tier] ?? 0;
 export const standaloneInlineMode = (tier: string): boolean => tierRank(tier) === 0;
 
+export function forwardPostingIssue(tier: string, post: { sourceChatId: string | null; forwardMessageId?: number | null }): string | null {
+  if (standaloneInlineMode(tier)) return "Keeping forward attribution requires Pro or Business. Turn off the option to post inline.";
+  if (!post.sourceChatId || !post.forwardMessageId) return "Forward the original message to IOAds again to keep its attribution.";
+  return null;
+}
+
 export function standalonePostingIssue(tier: string, post: {
   message: string; contentKind: string; richContent: string | null; richMessage: string | null;
   sourceChatId: string | null; sourceMessageId: number | null; inlineOptions: string | null;
+  forwardMessageId?: number | null; keepForwardOrigin?: number;
 }, botUsername: string): string | null {
+  if (post.keepForwardOrigin) return forwardPostingIssue(tier, post);
   let options: { has_media_spoiler?: boolean; reply_markup?: unknown; link_preview_options?: unknown };
   try { options = post.inlineOptions ? JSON.parse(post.inlineOptions) : {}; }
   catch { return "The saved post options are invalid. Edit the campaign post."; }

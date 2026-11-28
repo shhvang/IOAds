@@ -41,6 +41,7 @@ function account(tenantId: string, accountId: string): TelegramAdapter {
     canPost: (chatId) => invoke("canPost", [chatId]),
     sendMessage: (chatId, message, entities) => invoke("sendMessage", [chatId, message, entities]),
     copyMessage: (chatId, sourceChatId, messageId, requiresPremium) => invoke("copyMessage", [chatId, sourceChatId, messageId, requiresPremium]),
+    forwardMessage: (chatId, sourceChatId, messageId) => invoke("forwardMessage", [chatId, sourceChatId, messageId]),
     sendInline: (chatId, query) => invoke("sendInline", [chatId, query]),
     logout: () => invoke("logout", []),
     close: () => invoke("close", []),

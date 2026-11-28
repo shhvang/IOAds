@@ -54,7 +54,7 @@ export function createApiRouter(db: Database.Database): Router {
       const post = db.prepare("SELECT * FROM campaigns WHERE tenantId=? AND id=?").get(tid, campaignId) as Parameters<typeof standalonePostingIssue>[1] | undefined;
       if (!post) return res.status(404).json({ error: "Campaign not found." });
       const tenant = db.prepare("SELECT tierCode,productId FROM tenants WHERE tenantId=?").get(tid) as { tierCode: string; productId: string };
-      const postingIssue = tenant.productId === "ads-standalone" || tenant.tierCode === "free" ? standalonePostingIssue(tenant.tierCode, post, config.botUsername) : null;
+      const postingIssue = post.keepForwardOrigin || tenant.productId === "ads-standalone" || tenant.tierCode === "free" ? standalonePostingIssue(tenant.tierCode, post, config.botUsername) : null;
       const previousPremiumError = legacyPremiumSelectionIssue(db, tid, campaignId);
       res.json({ data: { postingIssue, previousPremiumError } });
     } catch (error) { failure(res, error); }
