@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 
 const ACCOUNT_GAP_SECONDS = 60;
-const GROUP_GAP_SECONDS = 3600;
+const GROUP_GAP_SECONDS = 300;
 const HOUR = 3600;
 const DAY = 24 * HOUR;
 const after = (time: string, seconds: number): string => new Date(Date.parse(time) + seconds * 1000).toISOString();
@@ -39,7 +39,7 @@ export function reserveSender(db: Database.Database, sender: number, time: strin
   const threshold = db.prepare(`SELECT attemptedAt FROM senderDeliveryAttempts
     WHERE telegramUserId=? AND attemptedAt>? ORDER BY attemptedAt DESC LIMIT 1 OFFSET ?`);
   let until = after(time, ACCOUNT_GAP_SECONDS);
-  for (const [window, maxAttempts] of [[HOUR, 30], [DAY, 120]] as const) {
+  for (const [window, maxAttempts] of [[HOUR, 30], [DAY, 300]] as const) {
     const oldest = threshold.get(sender, after(time, -window), maxAttempts - 1) as { attemptedAt: string } | undefined;
     if (oldest) {
       const windowEnds = after(oldest.attemptedAt, window);
@@ -74,11 +74,11 @@ export function recordSenderFailure(db: Database.Database, sender: number, chatI
     return { handled: true, retryAt: time };
   }
   if (/SLOWMODE_WAIT|slow[ -]?mode/i.test(message)) {
-    const until = after(time, wait ?? GROUP_GAP_SECONDS);
+    const until = after(time, wait ?? HOUR);
     deferGroup(db, sender, chatId, until);
     return { handled: true, retryAt: until };
   }
-  if (/USER_BANNED_IN_CHANNEL|CHAT_WRITE_FORBIDDEN|CHAT_SEND_(?:[A-Z_]+_)?FORBIDDEN|CHAT_ADMIN_REQUIRED|TOPIC_(?:CLOSED|DELETED)|CHANNEL_PRIVATE|not enough rights to send|not allowed to send|have no rights to send/i.test(message)) {
+  if (/USER_BANNED_IN_CHANNEL|CHAT_WRITE_FORBIDDEN|CHAT_SEND_(?:[A-Z_]+_)?FORBIDDEN|CHAT_ADMIN_REQUIRED|CHAT_RESTRICTED|TOPIC_(?:CLOSED|DELETED)|CHANNEL_PRIVATE|not enough rights to send|not allowed to send|have no (?:write access|rights to send)|can't use inline bots in the chat/i.test(message)) {
     deferGroup(db, sender, chatId, after(time, DAY));
     return { handled: true, retryAt: null };
   }
@@ -88,7 +88,7 @@ export function recordSenderFailure(db: Database.Database, sender: number, chatI
     return { handled: true, retryAt: until };
   }
   if (/sender (?:confirmation|request|worker) timeout|sender worker exited/i.test(message)) {
-    deferGroup(db, sender, chatId, after(time, GROUP_GAP_SECONDS));
+    deferGroup(db, sender, chatId, after(time, HOUR));
     return { handled: true, retryAt: null };
   }
   return { handled: false, retryAt: null };

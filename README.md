@@ -82,11 +82,13 @@ uses TDLib connections rather than Bot API polling.
 
 Each Telegram sender has a shared delivery budget across campaigns, admin group
 broadcasts, and connected sessions for the same Telegram user ID. IOAds starts
-at most one delivery attempt per minute, 30 per rolling hour, and 120 per rolling
-24 hours per sender. After a successful post, that sender waits at least one
-hour before posting to the same group again. Longer campaign cooldowns still apply.
-Busy campaigns take turns and recurring runs coalesce while an earlier round
-is queued. Large campaigns can take multiple days to complete.
+at most one delivery attempt per minute, 30 per rolling hour, and 300 per rolling
+24 hours per sender. Each campaign target follows its selected timer, with a
+minimum of five minutes between successful posts from the same sender to the
+same group. Longer campaign cooldowns still apply. Busy campaigns take turns
+and each target keeps at most one pending delivery, so a group on hold does
+not delay repeat posts to healthy groups. Large campaigns can take hours to
+complete a round.
 
 An explicit group slow-mode wait pauses that group for the full wait. Sender
 flood waits pause the whole sender. Telegram spam restrictions and frozen or

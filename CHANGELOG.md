@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.5 - 2026-11-29
+
+### Fixed
+- Let eligible groups follow campaign timers independently while honoring sender pacing and Telegram waits.
+- Set the shared group cooldown to five minutes and allow up to 300 delivery attempts per rolling day per sender.
+- Back off an archived campaign source that a sender cannot access, so it can continue delivering other campaigns.
+
 ## 0.11.4 - 2026-11-28
 
 ### Changed

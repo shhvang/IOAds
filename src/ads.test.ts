@@ -31,7 +31,8 @@ import type { AddressInfo } from "node:net";
 
 // The content and scheduling flows below fast-forward through the shared delivery pacing.
 const runSchedulerOnce: typeof runPacedScheduler = (db, getAdapter) => {
-  db.exec("DELETE FROM senderDeliveryState; DELETE FROM senderGroupPacing; DELETE FROM senderDeliveryAttempts;");
+  db.exec(`DELETE FROM senderDeliveryState; DELETE FROM senderGroupPacing; DELETE FROM senderDeliveryAttempts;
+    UPDATE deliveries SET sentAt='2000-01-01T00:00:00.000Z' WHERE status='sent';`);
   return runPacedScheduler(db, getAdapter);
 };
 

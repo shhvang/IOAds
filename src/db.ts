@@ -68,6 +68,12 @@ CREATE TABLE IF NOT EXISTS campaignSenderHolds (
   FOREIGN KEY (campaignId) REFERENCES campaigns(id) ON DELETE CASCADE,
   FOREIGN KEY (tenantId, accountId) REFERENCES accounts(tenantId, accountId) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS campaignSourceBackoff (
+  campaignId INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  accountId TEXT NOT NULL REFERENCES accounts(accountId) ON DELETE CASCADE,
+  postRevision INTEGER NOT NULL, retryAt TEXT NOT NULL,
+  PRIMARY KEY (campaignId, accountId)
+);
 CREATE INDEX IF NOT EXISTS campaigns_due ON campaigns(status, nextRunAt);
 CREATE TABLE IF NOT EXISTS campaignTargets (
   campaignId INTEGER NOT NULL, tenantId TEXT NOT NULL, accountId TEXT NOT NULL, chatId TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -143,6 +149,7 @@ export function openDb(path: string): Database.Database {
   db.exec("UPDATE promoDeliveries SET status='skipped',error='automatic bot broadcast disabled',claimedAt=NULL WHERE status IN ('pending','retry','claimed')");
   db.exec("CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(status, nextAttemptAt, id)");
   db.exec("CREATE INDEX IF NOT EXISTS deliveries_account_claim ON deliveries(accountId, status, claimedAt)");
+  db.exec("CREATE INDEX IF NOT EXISTS deliveries_target_status ON deliveries(campaignId,accountId,chatId,status,sentAt)");
   const tenantColumns = db.prepare("PRAGMA table_info(tenants)").all() as Array<{ name: string }>;
   if (!tenantColumns.some((column) => column.name === "controlBotFingerprint")) db.exec("ALTER TABLE tenants ADD COLUMN controlBotFingerprint TEXT");
   if (!tenantColumns.some((column) => column.name === "controlBotToken")) db.exec("ALTER TABLE tenants ADD COLUMN controlBotToken TEXT");
@@ -196,6 +203,7 @@ export function openDb(path: string): Database.Database {
   if (!campaignColumns.some((column) => column.name === "richContent")) db.exec("ALTER TABLE campaigns ADD COLUMN richContent TEXT");
   if (!campaignColumns.some((column) => column.name === "inlineOptions")) db.exec("ALTER TABLE campaigns ADD COLUMN inlineOptions TEXT");
   if (!campaignColumns.some((column) => column.name === "contentKind")) db.exec("ALTER TABLE campaigns ADD COLUMN contentKind TEXT NOT NULL DEFAULT 'legacy'");
+  migrateDeliveryPacing(db);
   db.exec("UPDATE campaigns SET contentKind='text',inlineMode=0 WHERE contentKind='legacy' AND inlineMode=1 AND richMessage IS NULL AND message!='[Telegram media or rich message]' AND tenantId IN (SELECT tenantId FROM localUsers)");
   const paymentColumns = db.prepare("PRAGMA table_info(planPayments)").all() as Array<{ name: string }>;
   const paymentNames = new Set(paymentColumns.map((column) => column.name));
@@ -210,6 +218,44 @@ export function openDb(path: string): Database.Database {
       .run(tier, JSON.stringify(PLAN_LIMITS[tier]), now(), tier);
   revokeOwnerAccounts(db);
   return db;
+}
+
+function migrateDeliveryPacing(db: Database.Database): void {
+  if (Number(db.pragma("user_version", { simple: true })) >= 1) return;
+  db.transaction(() => {
+    if (Number(db.pragma("user_version", { simple: true })) >= 1) return;
+    const time = now();
+    // Only lift waits that exactly match the previous local budget, never a
+    // recorded Telegram wait. Leave ambiguous and expired rows alone.
+    db.prepare(`UPDATE senderDeliveryState AS s SET sendAfter=?
+      WHERE s.sendAfter>? AND s.holdReason IS NULL
+        AND s.sendAfter=(SELECT strftime('%Y-%m-%dT%H:%M:%fZ',a.attemptedAt,'+1 day')
+          FROM senderDeliveryAttempts a WHERE a.telegramUserId=s.telegramUserId
+          ORDER BY a.attemptedAt DESC LIMIT 1 OFFSET 119)
+        AND NOT EXISTS (SELECT 1 FROM accounts a JOIN deliveries d ON d.accountId=a.accountId
+          WHERE a.telegramUserId=s.telegramUserId AND d.error IS NOT NULL AND d.nextAttemptAt>?)
+        AND NOT EXISTS (SELECT 1 FROM accounts a JOIN adminBroadcastTargets d ON d.accountId=a.accountId
+          WHERE a.telegramUserId=s.telegramUserId AND d.error IS NOT NULL AND d.nextAttemptAt>?)`).run(time, time, time, time);
+    db.prepare(`UPDATE senderGroupPacing AS p SET sendAfter=(
+        SELECT MAX(strftime('%Y-%m-%dT%H:%M:%fZ',g.lastSentAt,'+5 minutes'))
+        FROM accounts a JOIN groups g ON g.accountId=a.accountId
+        WHERE a.telegramUserId=p.telegramUserId AND g.chatId=p.chatId
+          AND strftime('%Y-%m-%dT%H:%M:%fZ',g.lastSentAt,'+1 hour')=p.sendAfter)
+      WHERE p.sendAfter>? AND EXISTS (SELECT 1 FROM accounts a JOIN groups g ON g.accountId=a.accountId
+          WHERE a.telegramUserId=p.telegramUserId AND g.chatId=p.chatId
+            AND strftime('%Y-%m-%dT%H:%M:%fZ',g.lastSentAt,'+1 hour')=p.sendAfter)
+        AND NOT EXISTS (SELECT 1 FROM accounts a JOIN deliveries d ON d.accountId=a.accountId
+          JOIN campaigns c ON c.id=d.campaignId
+          WHERE a.telegramUserId=p.telegramUserId AND d.chatId=p.chatId AND c.groupCooldownSeconds>=3600
+            AND d.status='sent' AND strftime('%Y-%m-%dT%H:%M:%fZ',d.sentAt,'+1 hour')=p.sendAfter)
+        AND NOT EXISTS (SELECT 1 FROM accounts a JOIN deliveries d ON d.accountId=a.accountId
+          WHERE a.telegramUserId=p.telegramUserId AND d.chatId=p.chatId AND d.error IS NOT NULL
+            AND (d.nextAttemptAt>? OR d.createdAt>strftime('%Y-%m-%dT%H:%M:%fZ',p.sendAfter,'-1 hour')))
+        AND NOT EXISTS (SELECT 1 FROM accounts a JOIN adminBroadcastTargets d ON d.accountId=a.accountId
+          WHERE a.telegramUserId=p.telegramUserId AND d.chatId=p.chatId AND d.error IS NOT NULL
+            AND (d.nextAttemptAt>? OR d.claimedAt IS NOT NULL))`).run(time, time, time);
+    db.pragma("user_version = 1");
+  }).immediate();
 }
 
 function migrateCampaignTargetKeys(db: Database.Database): void {

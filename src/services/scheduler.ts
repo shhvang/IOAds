@@ -44,8 +44,9 @@ function planDeliveries(db: Database.Database): void {
       JOIN accounts a ON a.tenantId=ct.tenantId AND a.accountId=ct.accountId JOIN tenants t ON t.tenantId=ct.tenantId JOIN campaigns c ON c.id=ct.campaignId
       WHERE ct.campaignId=? AND ct.tenantId=? AND ct.enabled=1 AND g.enabled=1 AND g.chatKind='group' AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId IS NOT NULL AND a.telegramUserId!=t.ownerId
       AND NOT ${senderHoldApplies}
-      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.campaignId=ct.campaignId AND d.accountId=ct.accountId AND d.status IN ('pending','retry','claimed') AND d.occurrenceKey NOT LIKE ? || ':%')`)
-      .run(occurrence, time, time, id, c.tenantId, occurrence);
+      AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.campaignId=ct.campaignId AND d.accountId=ct.accountId
+        AND d.chatId=ct.chatId AND d.status IN ('pending','retry','claimed'))`)
+      .run(occurrence, time, time, id, c.tenantId);
     console.log(`[planner] campaign ${id}: planned ${inserted.changes} deliveries`);
   });
   for (const row of due) plan(row.id);
@@ -67,6 +68,12 @@ function claimDelivery(db: Database.Database): Delivery | "deferred" | null {
         AND a.status='active' AND a.session IS NOT NULL AND a.telegramUserId IS NOT NULL AND a.telegramUserId!=t.ownerId
         AND g.enabled=1 AND g.chatKind='group' AND ct.enabled=1 AND NOT ${senderHoldApplies}
         AND ${senderReady} AND ${groupReady("d.chatId")}
+        AND NOT EXISTS (SELECT 1 FROM deliveries previous WHERE previous.campaignId=d.campaignId
+          AND previous.accountId=d.accountId AND previous.chatId=d.chatId AND previous.status='sent'
+          AND previous.sentAt>strftime('%Y-%m-%dT%H:%M:%fZ',@time,'-' || c.intervalSeconds || ' seconds'))
+        AND (t.tierCode IN ('pro','business') AND COALESCE(g.messageOverride,'')!='' OR NOT EXISTS (
+          SELECT 1 FROM campaignSourceBackoff source WHERE source.campaignId=c.id AND source.accountId=a.accountId
+            AND source.postRevision=c.postRevision AND source.retryAt>@time))
         AND (c.groupCooldownSeconds=0 OR g.lastSentAt IS NULL
           OR strftime('%Y-%m-%dT%H:%M:%fZ',g.lastSentAt,'+' || c.groupCooldownSeconds || ' seconds')<=@time)
         AND NOT EXISTS (
@@ -161,7 +168,17 @@ async function deliver(db: Database.Database, d: Delivery, getAdapter: (tenantId
     db.transaction(() => {
       const safety = recordSenderFailure(db, d.telegramUserId, d.chatId, now(), error);
       const delay = safety.handled ? null : retrySeconds(error, d.attempts);
-      const retryAt = safety.retryAt ?? (delay === null ? null : new Date(Date.now() + delay * 1000).toISOString());
+      let retryAt = safety.retryAt ?? (delay === null ? null : new Date(Date.now() + delay * 1000).toISOString());
+      if (!safety.handled && d.sourceChatId && /PARTICIPANT_ID_INVALID|(?:sender cannot read|unavailable to this sender).*archiv|archived forward is unavailable|banned this sender from the archive/i.test(String(error))) {
+        const sourceRetry = new Date(Date.now() + 30 * 60_000).toISOString();
+        db.prepare(`INSERT INTO campaignSourceBackoff(campaignId,accountId,postRevision,retryAt)
+          SELECT c.id,a.accountId,c.postRevision,? FROM campaigns c JOIN accounts a ON a.tenantId=c.tenantId
+          WHERE c.id=? AND a.accountId=? AND c.postRevision=?
+          ON CONFLICT(campaignId,accountId) DO UPDATE SET postRevision=excluded.postRevision,retryAt=excluded.retryAt`)
+          .run(sourceRetry, d.campaignId, d.accountId, d.postRevision);
+        // The campaign-wide source delay also covers this job. Editing the post clears it by revision.
+        retryAt = now();
+      }
       db.prepare("UPDATE deliveries SET status=?,nextAttemptAt=?,claimedAt=NULL,error=? WHERE id=? AND status='claimed'")
         .run(retryAt ? "retry" : "failed", retryAt, String(error).slice(0, 500), d.id);
       if (unauthorizedSession)
